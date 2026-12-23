@@ -784,6 +784,10 @@ func (d *DNSFilter) initFiltering(
 		return errors.Join(fmt.Errorf("creating allow rule storage: %w", err), rulesStorage.Close())
 	}
 
+	// Release builder scratch before the new engines are allocated.  The
+	// previous index stays installed until the swap below.
+	debug.FreeOSMemory()
+
 	filteringEngine := urlfilter.NewDNSEngine(rulesStorage)
 	filteringEngineAllow := urlfilter.NewDNSEngine(rulesStorageAllow)
 

@@ -3,6 +3,7 @@
 package domainindex
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net/netip"
 	"strings"
@@ -108,25 +109,34 @@ func (idx *Index) MatchDomain(host string, allow bool) (rule Rule, ok bool) {
 
 // networkRule returns the "||domain^" or "@@||domain^" rule stored for name.
 func (idx *Index) networkRule(name string, allow bool) (rule Rule, ok bool) {
-	start, end := idx.span(name)
-	for i := start; i < end; i++ {
-		flags, id, _, _, valid := decodeRecord(idx.data, idx.offset(i))
-		if !valid || flags&flagNetwork == 0 || (flags&flagAllow != 0) != allow {
-			continue
+	var (
+		found bool
+		id    uint32
+	)
+
+	idx.visit(name, func(flags uint8, list uint32, _ []netip.Addr) bool {
+		if flags&flagNetwork == 0 || (flags&flagAllow != 0) != allow {
+			return true
 		}
 
-		text := "||" + name + "^"
-		if allow {
-			text = "@@||" + name + "^"
-		}
+		found = true
+		id = list
 
-		return Rule{
-			Text:   text,
-			ListID: rules.ListID(id),
-		}, true
+		return false
+	})
+	if !found {
+		return Rule{}, false
 	}
 
-	return Rule{}, false
+	text := "||" + name + "^"
+	if allow {
+		text = "@@||" + name + "^"
+	}
+
+	return Rule{
+		Text:   text,
+		ListID: rules.ListID(id),
+	}, true
 }
 
 // domainStem returns the leading slice of host that can participate in a
@@ -181,33 +191,70 @@ func (idx *Index) MatchHosts(host string) (hosts []Host) {
 		return nil
 	}
 
-	start, end := idx.span(host)
-	for i := start; i < end; i++ {
-		flags, id, name, ips, valid := decodeRecord(idx.data, idx.offset(i))
-		if !valid || flags&flagNetwork != 0 {
-			continue
+	idx.visit(host, func(flags uint8, id uint32, ips []netip.Addr) bool {
+		if flags&flagNetwork != 0 {
+			return true
 		}
 
 		for _, ip := range ips {
 			hosts = append(hosts, Host{
-				Text:   ip.String() + " " + string(name),
+				Text:   ip.String() + " " + host,
 				IP:     ip,
 				ListID: rules.ListID(id),
 			})
 		}
-	}
+
+		return true
+	})
 
 	return hosts
 }
 
-// span returns the offset-table range of records whose name equals name.
-func (idx *Index) span(name string) (start, end int) {
-	count := int(idx.count)
-	lo, hi := 0, count
+// visit calls fn for every record whose domain is name.  fn returning false
+// stops the walk.  Names are stored reversed.  Lookup binary-searches block
+// leaders, steps back one block, and scans that block and the next, stopping
+// once a reconstructed name sorts after the key.  Non-leaders store the
+// reversed bytes that differ from the previous name.
+func (idx *Index) visit(name string, fn func(flags uint8, id uint32, ips []netip.Addr) bool) {
+	if idx == nil || idx.count == 0 || len(name) == 0 || len(name) > maxNameLen {
+		return
+	}
+
+	var key [maxNameLen]byte
+	for i := 0; i < len(name); i++ {
+		key[len(name)-1-i] = name[i]
+	}
+
+	block := idx.findBlock(key[:len(name)])
+	idx.scanBlocks(block, key[:len(name)], fn)
+}
+
+// nBlocks returns the number of front-coded blocks.
+func (idx *Index) nBlocks() (n int) {
+	n = (int(idx.count) + blockSize - 1) / blockSize
+	if n < 1 {
+		return 0
+	}
+
+	return n
+}
+
+// blockPos returns the absolute offset of block b's first record.
+func (idx *Index) blockPos(b int) (pos int) {
+	off := headerSize + b*4
+
+	return int(binary.LittleEndian.Uint32(idx.data[off : off+4]))
+}
+
+// findBlock returns the first block that can contain key.  key is the reversed
+// domain.
+func (idx *Index) findBlock(key []byte) (block int) {
+	nBlocks := idx.nBlocks()
+	lo, hi := 0, nBlocks
 	for lo < hi {
 		mid := (lo + hi) / 2
-		got, ok := nameAt(idx.data, idx.offset(mid))
-		if !ok || bytesCompare(got, name) < 0 {
+		rev, ok := idx.leader(mid)
+		if !ok || bytes.Compare(rev, key) < 0 {
 			lo = mid + 1
 
 			continue
@@ -216,50 +263,119 @@ func (idx *Index) span(name string) (start, end int) {
 		hi = mid
 	}
 
-	start = lo
-	for end = start; end < count; end++ {
-		got, ok := nameAt(idx.data, idx.offset(end))
-		if !ok || bytesCompare(got, name) != 0 {
-			break
-		}
+	if lo > 0 {
+		lo--
 	}
 
-	return start, end
+	return lo
 }
 
-// offset returns the absolute file offset of record i.
-func (idx *Index) offset(i int) (off uint32) {
-	pos := headerSize + i*4
+// leader returns the reversed name of a block leader.
+func (idx *Index) leader(block int) (rev []byte, ok bool) {
+	pos := idx.blockPos(block)
+	if pos < 0 || pos+packedFixed > len(idx.data) || idx.data[pos] != prefixFull {
+		return nil, false
+	}
 
-	return binary.LittleEndian.Uint32(idx.data[pos : pos+4])
+	sufLen := int(idx.data[pos+1])
+	start := pos + packedFixed
+	if start+sufLen > len(idx.data) {
+		return nil, false
+	}
+
+	return idx.data[start : start+sufLen], true
 }
 
-// bytesCompare compares name with a string without allocating.
-func bytesCompare(name []byte, host string) (cmp int) {
-	n := len(name)
-	if len(host) < n {
-		n = len(host)
+// scanBlocks walks block and the following block until names pass key.
+func (idx *Index) scanBlocks(
+	block int,
+	key []byte,
+	fn func(flags uint8, id uint32, ips []netip.Addr) bool,
+) {
+	nBlocks := idx.nBlocks()
+	var rev [maxNameLen]byte
+	revLen := 0
+	pos := idx.blockPos(block)
+	endBlock := block + 2
+	if endBlock > nBlocks {
+		endBlock = nBlocks
 	}
 
-	for i := range n {
-		if name[i] == host[i] {
-			continue
-		}
-
-		if name[i] < host[i] {
-			return -1
-		}
-
-		return 1
+	end := len(idx.data)
+	if endBlock < nBlocks {
+		end = idx.blockPos(endBlock)
 	}
 
-	switch {
-	case len(name) < len(host):
-		return -1
-	case len(name) > len(host):
-		return 1
-	default:
-		return 0
+	for pos+packedFixed <= end && pos+packedFixed <= len(idx.data) {
+		prefix := idx.data[pos]
+		sufLen := int(idx.data[pos+1])
+		flags := idx.data[pos+2]
+		id := uint32(binary.LittleEndian.Uint16(idx.data[pos+3 : pos+5]))
+		nIP := int(idx.data[pos+5])
+		sufStart := pos + packedFixed
+		sufEnd := sufStart + sufLen
+		if sufEnd > len(idx.data) {
+			return
+		}
+
+		suf := idx.data[sufStart:sufEnd]
+		if prefix == prefixFull {
+			if sufLen > len(rev) {
+				return
+			}
+
+			copy(rev[:sufLen], suf)
+			revLen = sufLen
+		} else {
+			n := int(prefix) + sufLen
+			if int(prefix) > revLen || n > len(rev) {
+				return
+			}
+
+			copy(rev[prefix:n], suf)
+			revLen = n
+		}
+
+		ipPos := sufEnd
+		var stack [8]netip.Addr
+		ips := stack[:0]
+		if nIP > len(stack) {
+			ips = make([]netip.Addr, 0, nIP)
+		}
+
+		for range nIP {
+			if ipPos >= len(idx.data) {
+				return
+			}
+
+			n := int(idx.data[ipPos])
+			ipPos++
+			if (n != 4 && n != 16) || ipPos+n > len(idx.data) {
+				return
+			}
+
+			if n == 4 {
+				ips = append(ips, netip.AddrFrom4([4]byte(idx.data[ipPos:ipPos+4])))
+			} else {
+				ips = append(ips, netip.AddrFrom16([16]byte(idx.data[ipPos:ipPos+16])))
+			}
+
+			ipPos += n
+		}
+
+		cmp := bytes.Compare(rev[:revLen], key)
+		if cmp > 0 {
+			return
+		}
+
+		if cmp == 0 && !fn(flags, id, ips) {
+			return
+		}
+
+		pos = ipPos
+		if pos >= end {
+			return
+		}
 	}
 }
 

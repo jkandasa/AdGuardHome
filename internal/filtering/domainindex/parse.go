@@ -1,6 +1,7 @@
 package domainindex
 
 import (
+	"bytes"
 	"net/netip"
 	"strings"
 )
@@ -101,7 +102,12 @@ func bytesCut(data []byte) (line, rest []byte) {
 
 // isSkippable reports whether urlfilter would ignore line for DNS filtering.
 func isSkippable(line string) (ok bool) {
-	if line == "" {
+	return isSkippableBytes([]byte(line))
+}
+
+// isSkippableBytes is isSkippable without copying line.
+func isSkippableBytes(line []byte) (ok bool) {
+	if len(line) == 0 {
 		return true
 	}
 
@@ -109,12 +115,38 @@ func isSkippable(line string) (ok bool) {
 		return true
 	}
 
-	if isCosmetic(line) {
+	if isCosmeticBytes(line) {
 		return true
 	}
 
 	// A leading '#' that is not a cosmetic marker is a comment.
 	return line[0] == '#'
+}
+
+// isCosmeticBytes reports whether line is a cosmetic rule.  A marker whose
+// first byte is preceded by a space is a hosts comment, not a cosmetic rule.
+func isCosmeticBytes(line []byte) (ok bool) {
+	return cosmeticMarkerBytes(line, '#') || cosmeticMarkerBytes(line, '$')
+}
+
+func cosmeticMarkerBytes(line []byte, first byte) (ok bool) {
+	start := bytes.IndexByte(line, first)
+	if start < 0 {
+		return false
+	}
+
+	if start > 0 && line[start-1] == ' ' {
+		return false
+	}
+
+	rest := line[start:]
+	for _, marker := range cosmeticMarkers {
+		if len(marker) > 0 && marker[0] == first && bytes.HasPrefix(rest, []byte(marker)) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // isCosmetic reports whether line is a cosmetic rule, using urlfilter's marker
@@ -151,22 +183,99 @@ func cosmeticMarkerAt(line string, first byte) (ok bool) {
 // parseDomainLine parses "||domain^" and "@@||domain^".  The domain uses a
 // label boundary, which is what the trailing '^' means for a DNS name.
 func parseDomainLine(line string) (domain string, flags uint8, ok bool) {
+	raw, flags, ok := parseDomainBytes([]byte(line))
+	if !ok {
+		return "", 0, false
+	}
+
+	return string(raw), flags, true
+}
+
+// parseDomainBytes is parseDomainLine for a line that is not copied.
+func parseDomainBytes(line []byte) (domain []byte, flags uint8, ok bool) {
 	body := line
-	if strings.HasPrefix(body, "@@") {
+	if bytes.HasPrefix(body, []byte("@@")) {
 		flags = flagAllow
 		body = body[len("@@"):]
 	}
 
-	if !strings.HasPrefix(body, "||") || !strings.HasSuffix(body, "^") {
-		return "", 0, false
+	if !bytes.HasPrefix(body, []byte("||")) || !bytes.HasSuffix(body, []byte("^")) {
+		return nil, 0, false
 	}
 
 	domain = body[len("||") : len(body)-1]
-	if !isDomainName(domain) {
-		return "", 0, false
+	if !isDomainNameBytes(domain) {
+		return nil, 0, false
 	}
 
 	return domain, flags, true
+}
+
+// parseHostBytes parses a hosts-file line without copying it.  A line that is
+// only a domain name becomes 0.0.0.0 and matches that name exactly.
+func parseHostBytes(line []byte) (hosts [][]byte, ip netip.Addr, ok bool) {
+	parsed := line
+	if i := bytes.IndexByte(parsed, '#'); i > 0 {
+		parsed = parsed[:i-1]
+	}
+
+	first, rest := splitWSBytes(parsed)
+	if len(first) == 0 {
+		return nil, netip.Addr{}, false
+	}
+
+	if len(rest) == 0 {
+		if !isDomainNameBytes(first) {
+			return nil, netip.Addr{}, false
+		}
+
+		return [][]byte{first}, netip.IPv4Unspecified(), true
+	}
+
+	addr, err := netip.ParseAddr(string(first))
+	if err != nil {
+		return nil, netip.Addr{}, false
+	}
+
+	for len(rest) > 0 {
+		var host []byte
+		host, rest = splitWSBytes(rest)
+		if len(host) == 0 {
+			break
+		}
+
+		hosts = append(hosts, host)
+	}
+
+	if len(hosts) == 0 {
+		return nil, netip.Addr{}, false
+	}
+
+	return hosts, addr, true
+}
+
+func splitWSBytes(s []byte) (before, after []byte) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+
+	s = s[i:]
+	j := 0
+	for j < len(s) && s[j] != ' ' && s[j] != '\t' {
+		j++
+	}
+
+	if j == len(s) {
+		return s, nil
+	}
+
+	k := j
+	for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
+		k++
+	}
+
+	return s[:j], s[k:]
 }
 
 // parseHostLine parses a hosts-file line the way urlfilter's host rules do.
@@ -248,7 +357,11 @@ func isASCIISpace(c byte) (ok bool) {
 // hosts rule.  The label rules follow that parser so a line is indexed only
 // when urlfilter would also treat it as an exact hosts rule.
 func isDomainName(name string) (ok bool) {
-	if name == "" || len(name) > maxDomainNameLen {
+	return isDomainNameBytes([]byte(name))
+}
+
+func isDomainNameBytes(name []byte) (ok bool) {
+	if len(name) == 0 || len(name) > maxDomainNameLen {
 		return false
 	}
 
@@ -256,29 +369,33 @@ func isDomainName(name string) (ok bool) {
 		return false
 	}
 
-	label, tail, found := strings.Cut(name, ".")
-	for ; found; label, tail, found = strings.Cut(tail, ".") {
-		if !isDomainLabel(label, false) {
+	for len(name) > 0 {
+		label, rest, found := bytes.Cut(name, []byte("."))
+		tld := !found
+		if !isDomainLabelBytes(label, tld) {
 			return false
 		}
+
+		if !found {
+			return true
+		}
+
+		name = rest
 	}
 
-	return isDomainLabel(label, true)
+	return false
 }
 
-// isDomainLabel reports whether label is a hostname label.  tld requires a
-// letter at both ends and a length of at least two, matching urlfilter.
-func isDomainLabel(label string, tld bool) (ok bool) {
-	if label == "" || len(label) > maxDomainLabelLen {
+func isDomainLabelBytes(label []byte, tld bool) (ok bool) {
+	if len(label) == 0 || len(label) > maxDomainLabelLen {
 		return false
 	}
 
-	if strings.HasPrefix(label, "xn--") && len(label) < 8 {
+	if bytes.HasPrefix(label, []byte("xn--")) && len(label) < 8 {
 		return false
 	}
 
-	for i := range len(label) {
-		c := label[i]
+	for i, c := range label {
 		letter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 		digit := c >= '0' && c <= '9'
 		if letter || digit {
