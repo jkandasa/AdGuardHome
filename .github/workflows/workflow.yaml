@@ -4,8 +4,7 @@
   'NODE_VERSION': '24'
 'jobs':
   'ESLint':
-    'if': |
-      ${{ github.repository_owner != 'AdGuardSoftwareLimited' }}
+    'if': false
     'permissions':
       'contents': 'read'
     'runs-on': 'ubuntu-latest'
@@ -37,8 +36,7 @@
               run lint \
               ;
   'TestJob':
-    'if': |
-      ${{ github.repository_owner != 'AdGuardSoftwareLimited' }}
+    'if': false
     'permissions':
       'contents': 'read'
     'runs-on': '${{ matrix.os }}'
@@ -97,8 +95,7 @@
           'token': '${{ secrets.CODECOV_TOKEN }}'
           'file': './cover.out'
   'BuildSnapshot':
-    'if': |
-      ${{ github.repository_owner != 'AdGuardSoftwareLimited' }}
+    'if': false
     'needs': 'TestJob'
     'permissions':
       'contents': 'read'
@@ -153,13 +150,9 @@
               build-docker \
               ;
 'name': 'Test and snapshot workflow'
+# Disabled.  publish-image.yaml is the only workflow that should run.
 'on':
-  'push':
-    'tags':
-      - 'v*'
-    'branches':
-      - '*'
-  'pull_request':
+  'workflow_dispatch':
 # Permissions are disabled for all the jobs by default, and then overridden for
 # specific jobs if needed.  This is a recommended practice for security reasons,
 # and also allows to avoid mistakes with permissions when creating new jobs.

@@ -239,10 +239,8 @@
             CACHE_BUSTER=${{ inputs.cache_buster || '0' }}
             CLIENT_DIR=${{ env.CLIENT_DIR }}
 'name': 'Build and test QA artifacts'
+# Disabled.  publish-image.yaml is the only workflow that should run.
 'on':
-  'push':
-    'branches':
-      - '*'
   'workflow_dispatch':
     'inputs':
       'cache_buster':

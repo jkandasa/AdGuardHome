@@ -20,10 +20,9 @@
         +refs/tags/*:refs/tags/*
         ^refs/heads/*@private
 'name': 'Mirror'
+# Disabled.  publish-image.yaml is the only workflow that should run.
 'on':
-  'push':
-    'branches': ['master']
-  'workflow_dispatch': null
+  'workflow_dispatch':
 # Permissions are disabled for all the jobs by default, and then overridden for
 # specific jobs if needed.  This is a recommended practice for security reasons,
 # and also allows to avoid mistakes with permissions when creating new jobs.
