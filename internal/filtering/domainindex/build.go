@@ -4,41 +4,33 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"hash/maphash"
 	"math"
 	"net/netip"
+	"sort"
 
 	"github.com/AdguardTeam/urlfilter/rules"
 )
 
-// headerSize is the size of the index header.
-//
-//	magic uint32, version uint32, slots uint32, count uint32
+// headerSize is the index header: magic, version, count, reserved.
 const headerSize = 16
 
-// slotSize is one open-addressed slot: hash uint64, record offset uint32, pad.
-const slotSize = 16
-
-// recPrefix is the fixed prefix of a record before the name length:
-// next uint32, flags uint8, list ID uint64.
-const recPrefix = 4 + 1 + 8
+// recFixed is the fixed prefix of a record: name length, flags, list ID, IP count.
+const recFixed = 7
 
 const (
 	indexMagic   uint32 = 0x43484741 // 'AGHC'
-	indexVersion uint32 = 1
+	indexVersion uint32 = 2
 )
 
-// Record flags.
+// Record flags.  Hosts rules have neither bit set.
 const (
 	flagAllow uint8 = 1 << iota
 	flagNetwork
-	flagHas4
-	flagHas6
 )
 
-// maxTextLen is the longest rule text stored in the index.  Longer lines stay
-// on the urlfilter engine.
-const maxTextLen = 64 * 1024
+// maxNameLen is the longest name stored in the index.  Longer lines stay on
+// the urlfilter engine.  A domain name is at most 253 bytes.
+const maxNameLen = 255
 
 // Builder collects simple rules and compiles them into an [Index].
 type Builder struct {
@@ -48,15 +40,7 @@ type Builder struct {
 	excluded map[string]struct{}
 
 	recs bytes.Buffer
-	refs []ref
-
-	seed maphash.Seed
-}
-
-// ref points at one record in recs.
-type ref struct {
-	hash uint64
-	rel  uint32
+	offs []uint32
 }
 
 // NewBuilder returns a builder.  excluded is the set of simple rule texts that
@@ -64,7 +48,6 @@ type ref struct {
 func NewBuilder(excluded map[string]struct{}) (b *Builder) {
 	return &Builder{
 		excluded: excluded,
-		seed:     maphash.MakeSeed(),
 	}
 }
 
@@ -101,107 +84,69 @@ func (b *Builder) Consume(listID rules.ListID, data []byte) (complex []byte) {
 // add indexes one line.  It reports whether the line was a simple rule and was
 // stored.
 func (b *Builder) add(listID rules.ListID, text string) (ok bool) {
-	if len(text) == 0 || len(text) > maxTextLen {
+	if len(text) == 0 || listID > math.MaxUint32 {
 		return false
 	}
 
 	if hosts, ip, isHost := parseHostLine(text); isHost {
 		for _, host := range hosts {
-			if len(host) == 0 || len(host) > math.MaxUint16 {
+			if len(host) == 0 || len(host) > maxNameLen {
 				return false
 			}
 		}
 
 		for _, host := range hosts {
-			b.append(listID, host, text, 0, ip)
+			b.append(host, 0, uint32(listID), []netip.Addr{ip})
 		}
 
 		return true
 	}
 
 	domain, flags, isDomain := parseDomainLine(text)
-	if !isDomain || len(domain) > math.MaxUint16 {
+	if !isDomain || len(domain) > maxNameLen {
 		return false
 	}
 
-	b.append(listID, asciiLower(domain), text, flags|flagNetwork, netip.Addr{})
+	b.append(asciiLower(domain), flags|flagNetwork, uint32(listID), nil)
 
 	return true
 }
 
-// append writes one record and remembers its hash.
-func (b *Builder) append(
-	listID rules.ListID,
-	name string,
-	text string,
-	flags uint8,
-	ip netip.Addr,
-) {
-	if ip.IsValid() {
-		if ip.Is4() {
-			flags |= flagHas4
-		} else {
-			flags |= flagHas6
-		}
-	}
-
+// append writes one record and remembers where it starts.
+func (b *Builder) append(name string, flags uint8, listID uint32, ips []netip.Addr) {
 	rel := b.recs.Len()
-	if rel > math.MaxUint32 {
+	if uint64(rel) > math.MaxUint32 {
 		return
 	}
 
-	var prefix [recPrefix]byte
-	// next is filled after the records are copied into the mapping.
-	prefix[4] = flags
-	binary.LittleEndian.PutUint64(prefix[5:], uint64(listID))
-	b.recs.Write(prefix[:])
-
-	var nameLen [2]byte
-	binary.LittleEndian.PutUint16(nameLen[:], uint16(len(name)))
-	b.recs.Write(nameLen[:])
-	b.recs.WriteString(name)
-
-	if flags&flagHas4 != 0 {
-		addr := ip.As4()
-		b.recs.Write(addr[:])
-	} else if flags&flagHas6 != 0 {
-		addr := ip.As16()
-		b.recs.Write(addr[:])
-	}
-
-	var textLen [2]byte
-	binary.LittleEndian.PutUint16(textLen[:], uint16(len(text)))
-	b.recs.Write(textLen[:])
-	b.recs.WriteString(text)
-
-	b.refs = append(b.refs, ref{
-		hash: maphash.String(b.seed, name),
-		rel:  uint32(rel),
-	})
+	b.offs = append(b.offs, uint32(rel))
+	writeRecord(&b.recs, name, flags, listID, ips)
 }
 
-// Build compiles the collected rules.  It returns a nil index when no simple
-// rules were collected.
+// Build compiles the collected rules.  Duplicate names are merged: stacked
+// blocklists repeat the same domains, and keeping each copy is what made the
+// process run out of memory.  It returns a nil index when no simple rules were
+// collected.
 func (b *Builder) Build() (idx *Index, err error) {
-	count := len(b.refs)
+	if len(b.offs) == 0 {
+		return nil, nil
+	}
+
+	packed, offs := b.compact()
+	count := len(offs)
 	if count == 0 {
 		return nil, nil
 	}
 
-	if count > math.MaxUint32/2 {
-		return nil, fmt.Errorf("too many simple rules: %d", count)
-	}
-
-	slots := pow2AtLeast(uint64(count) * 2)
-	if slots == 0 || slots > math.MaxUint32 {
-		return nil, fmt.Errorf("simple-rule table does not fit: %d rules", count)
-	}
-
-	recBytes := b.recs.Len()
-	size64 := uint64(headerSize) + slots*uint64(slotSize) + uint64(recBytes)
+	size64 := uint64(headerSize) + uint64(count)*4 + uint64(len(packed))
 	if size64 > math.MaxUint32 || size64 > uint64(math.MaxInt) {
 		return nil, fmt.Errorf("simple-rule index is too large: %d bytes", size64)
 	}
+
+	// Drop the unsorted copy before allocating the mapping so both are not
+	// live together.
+	b.recs = bytes.Buffer{}
+	b.offs = nil
 
 	data, heap, err := allocIndex(int(size64))
 	if err != nil {
@@ -210,99 +155,221 @@ func (b *Builder) Build() (idx *Index, err error) {
 
 	idx = &Index{
 		data:  data,
-		seed:  b.seed,
-		slots: uint32(slots),
 		count: uint32(count),
 		heap:  heap,
 	}
 
 	binary.LittleEndian.PutUint32(data[0:], indexMagic)
 	binary.LittleEndian.PutUint32(data[4:], indexVersion)
-	binary.LittleEndian.PutUint32(data[8:], uint32(slots))
-	binary.LittleEndian.PutUint32(data[12:], uint32(count))
+	binary.LittleEndian.PutUint32(data[8:], uint32(count))
 
-	recStart := headerSize + int(slots)*slotSize
-	copy(data[recStart:], b.recs.Bytes())
-
-	if err = idx.insert(recStart, b.refs); err != nil {
-		_ = idx.Close()
-
-		return nil, err
+	recStart := headerSize + count*4
+	for i, off := range offs {
+		binary.LittleEndian.PutUint32(data[headerSize+i*4:], uint32(recStart)+off)
 	}
+
+	copy(data[recStart:], packed)
 
 	return idx, nil
 }
 
-// insert places every record into the hash table and links records that share
-// a name.  refs are in load order, so each chain runs from the earliest rule
-// to the latest.
-func (idx *Index) insert(recStart int, refs []ref) (err error) {
-	mask := idx.slots - 1
+// compact sorts rules by name and merges duplicates.  The returned offsets are
+// relative to the start of the packed records.
+func (b *Builder) compact() (packed []byte, offs []uint32) {
+	raw := b.recs.Bytes()
+	sort.Slice(b.offs, func(i, j int) bool {
+		left, _ := nameAt(raw, b.offs[i])
+		right, _ := nameAt(raw, b.offs[j])
+		cmp := bytes.Compare(left, right)
+		if cmp == 0 {
+			return b.offs[i] < b.offs[j]
+		}
 
-	for _, ref := range refs {
-		abs := uint32(recStart) + ref.rel
-		slot := uint32(ref.hash & uint64(mask))
+		return cmp < 0
+	})
 
-		placed := false
-		for range idx.slots {
-			slotAt := headerSize + slot*slotSize
-			recOff := binary.LittleEndian.Uint32(idx.data[slotAt+8:])
-			if recOff == 0 {
-				binary.LittleEndian.PutUint64(idx.data[slotAt:], ref.hash)
-				binary.LittleEndian.PutUint32(idx.data[slotAt+8:], abs)
-				placed = true
+	var out bytes.Buffer
+	for i := 0; i < len(b.offs); {
+		name, ok := nameAt(raw, b.offs[i])
+		if !ok {
+			i++
 
+			continue
+		}
+
+		j := i + 1
+		for j < len(b.offs) {
+			next, okNext := nameAt(raw, b.offs[j])
+			if !okNext || !bytes.Equal(name, next) {
 				break
 			}
 
-			stored := binary.LittleEndian.Uint64(idx.data[slotAt:])
-			if stored == ref.hash && idx.sameName(recOff, abs) {
-				idx.link(recOff, abs)
-				placed = true
+			j++
+		}
 
-				break
+		groupOffs := writeGroup(&out, raw, b.offs[i:j])
+		offs = append(offs, groupOffs...)
+		i = j
+	}
+
+	return out.Bytes(), offs
+}
+
+// writeGroup writes the merged records for one domain name.  Network rules
+// keep the earliest list id.  Hosts rules keep every distinct address in the
+// order they were loaded.
+func writeGroup(out *bytes.Buffer, raw []byte, group []uint32) (offs []uint32) {
+	var (
+		allowID   uint32
+		blockID   uint32
+		haveAllow bool
+		haveBlock bool
+		hostID    uint32
+		haveHost  bool
+		hostIPs   []netip.Addr
+		name      string
+	)
+
+	for _, off := range group {
+		flags, id, gotName, ips, ok := decodeRecord(raw, off)
+		if !ok {
+			continue
+		}
+
+		name = string(gotName)
+		if flags&flagNetwork != 0 {
+			if flags&flagAllow != 0 {
+				if !haveAllow {
+					allowID = id
+					haveAllow = true
+				}
+			} else if !haveBlock {
+				blockID = id
+				haveBlock = true
 			}
 
-			slot = (slot + 1) & mask
+			continue
 		}
 
-		if !placed {
-			return fmt.Errorf("simple-rule table is full at %d rules", idx.count)
+		if !haveHost {
+			hostID = id
+			haveHost = true
+		}
+
+		for _, ip := range ips {
+			if !containsAddr(hostIPs, ip) {
+				hostIPs = append(hostIPs, ip)
+			}
 		}
 	}
 
-	return nil
+	if name == "" {
+		return nil
+	}
+
+	if haveAllow {
+		offs = append(offs, uint32(out.Len()))
+		writeRecord(out, name, flagAllow|flagNetwork, allowID, nil)
+	}
+
+	if haveBlock {
+		offs = append(offs, uint32(out.Len()))
+		writeRecord(out, name, flagNetwork, blockID, nil)
+	}
+
+	if haveHost {
+		offs = append(offs, uint32(out.Len()))
+		writeRecord(out, name, 0, hostID, hostIPs)
+	}
+
+	return offs
 }
 
-// link appends abs at the end of the chain that starts at head.
-func (idx *Index) link(head, abs uint32) {
-	for {
-		next := binary.LittleEndian.Uint32(idx.data[head:])
-		if next == 0 {
-			binary.LittleEndian.PutUint32(idx.data[head:], abs)
+// writeRecord appends one record to buf.
+func writeRecord(buf *bytes.Buffer, name string, flags uint8, listID uint32, ips []netip.Addr) {
+	buf.WriteByte(byte(len(name)))
+	buf.WriteByte(flags)
 
-			return
+	var idb [4]byte
+	binary.LittleEndian.PutUint32(idb[:], listID)
+	buf.Write(idb[:])
+	buf.WriteByte(byte(len(ips)))
+	buf.WriteString(name)
+
+	for _, ip := range ips {
+		if ip.Is4() {
+			buf.WriteByte(4)
+			addr := ip.As4()
+			buf.Write(addr[:])
+		} else {
+			buf.WriteByte(16)
+			addr := ip.As16()
+			buf.Write(addr[:])
 		}
-
-		head = next
 	}
 }
 
-// sameName reports whether two records store the same name.
-func (idx *Index) sameName(a, b uint32) (ok bool) {
-	left, okLeft := idx.nameBytes(a)
-	right, okRight := idx.nameBytes(b)
-	if !okLeft || !okRight || len(left) != len(right) {
-		return false
+// decodeRecord reads one record from data at off.
+func decodeRecord(
+	data []byte,
+	off uint32,
+) (flags uint8, id uint32, name []byte, ips []netip.Addr, ok bool) {
+	if int(off)+recFixed > len(data) {
+		return 0, 0, nil, nil, false
 	}
 
-	for i := range left {
-		if left[i] != right[i] {
-			return false
+	nameLen := int(data[off])
+	flags = data[off+1]
+	id = binary.LittleEndian.Uint32(data[off+2 : off+6])
+	nIP := int(data[off+6])
+	nameStart := int(off) + recFixed
+	nameEnd := nameStart + nameLen
+	if nameEnd > len(data) {
+		return 0, 0, nil, nil, false
+	}
+
+	name = data[nameStart:nameEnd]
+	pos := nameEnd
+	ips = make([]netip.Addr, 0, nIP)
+	for range nIP {
+		if pos >= len(data) {
+			return 0, 0, nil, nil, false
+		}
+
+		n := int(data[pos])
+		pos++
+		if (n != 4 && n != 16) || pos+n > len(data) {
+			return 0, 0, nil, nil, false
+		}
+
+		if n == 4 {
+			ips = append(ips, netip.AddrFrom4([4]byte(data[pos:pos+4])))
+		} else {
+			ips = append(ips, netip.AddrFrom16([16]byte(data[pos:pos+16])))
+		}
+
+		pos += n
+	}
+
+	return flags, id, name, ips, true
+}
+
+// nameAt returns the name stored at off.
+func nameAt(data []byte, off uint32) (name []byte, ok bool) {
+	_, _, name, _, ok = decodeRecord(data, off)
+
+	return name, ok
+}
+
+// containsAddr reports whether ips already contains ip.
+func containsAddr(ips []netip.Addr, ip netip.Addr) (ok bool) {
+	for _, have := range ips {
+		if have == ip {
+			return true
 		}
 	}
 
-	return true
+	return false
 }
 
 // allocIndex returns size bytes of index storage.  A failed mapping falls back
@@ -315,23 +382,4 @@ func allocIndex(size int) (data []byte, heap bool, err error) {
 	}
 
 	return make([]byte, size), true, nil
-}
-
-// pow2AtLeast returns the smallest power of two greater than or equal to n.
-// It returns 0 when that value does not fit in a uint64.
-func pow2AtLeast(n uint64) (p uint64) {
-	if n <= 2 {
-		return 2
-	}
-
-	p = 2
-	for p < n {
-		if p > math.MaxUint64/2 {
-			return 0
-		}
-
-		p <<= 1
-	}
-
-	return p
 }

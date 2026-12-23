@@ -16,7 +16,8 @@ func mmapAlloc(n int) (data []byte, err error) {
 		return []byte{}, nil
 	}
 
-	if n > math.MaxUint32 {
+	// n is an int.  On 32-bit Windows that type cannot hold MaxUint32.
+	if uint64(n) > math.MaxUint32 {
 		return nil, fmt.Errorf("index is too large: %d bytes", n)
 	}
 

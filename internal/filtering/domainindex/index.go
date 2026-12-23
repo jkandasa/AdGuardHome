@@ -4,7 +4,6 @@ package domainindex
 
 import (
 	"encoding/binary"
-	"hash/maphash"
 	"net/netip"
 	"strings"
 
@@ -18,14 +17,7 @@ type Index struct {
 	// was not available, a single heap slice with no interior pointers.
 	data []byte
 
-	// seed hashes domain names into slots.  It is process-local; the index is
-	// rebuilt whenever filters are loaded.
-	seed maphash.Seed
-
-	// slots is the number of hash slots.  It is a power of two.
-	slots uint32
-
-	// count is the number of stored rules.
+	// count is the number of stored rules after duplicate names are merged.
 	count uint32
 
 	// heap is true when data is a Go slice rather than a mapping.
@@ -71,7 +63,6 @@ func (idx *Index) Close() (err error) {
 
 	data := idx.data
 	idx.data = nil
-	idx.slots = 0
 	idx.count = 0
 	if idx.heap {
 		return nil
@@ -90,7 +81,7 @@ func (idx *Index) Close() (err error) {
 // separator.  A separator is any character other than a space, a letter, a
 // digit, or ".", "%", "_", "-".
 func (idx *Index) MatchDomain(host string, allow bool) (rule Rule, ok bool) {
-	if idx == nil || idx.slots == 0 || host == "" {
+	if idx == nil || idx.count == 0 || host == "" {
 		return Rule{}, false
 	}
 
@@ -99,30 +90,9 @@ func (idx *Index) MatchDomain(host string, allow bool) (rule Rule, ok bool) {
 		return Rule{}, false
 	}
 
-	var (
-		bestOff uint32
-		bestLen int
-		found   bool
-	)
-
 	for name := stem; name != ""; {
-		if off, hit := idx.chain(name); hit {
-			for off != 0 {
-				flags, _, next, valid := idx.recordHead(off)
-				if !valid {
-					break
-				}
-
-				if flags&flagNetwork != 0 && (flags&flagAllow != 0) == allow {
-					if !found || len(name) > bestLen || (len(name) == bestLen && off < bestOff) {
-						bestOff = off
-						bestLen = len(name)
-						found = true
-					}
-				}
-
-				off = next
-			}
+		if rule, hit := idx.networkRule(name, allow); hit {
+			return rule, true
 		}
 
 		dot := strings.IndexByte(name, '.')
@@ -133,11 +103,30 @@ func (idx *Index) MatchDomain(host string, allow bool) (rule Rule, ok bool) {
 		name = name[dot+1:]
 	}
 
-	if !found {
-		return Rule{}, false
+	return Rule{}, false
+}
+
+// networkRule returns the "||domain^" or "@@||domain^" rule stored for name.
+func (idx *Index) networkRule(name string, allow bool) (rule Rule, ok bool) {
+	start, end := idx.span(name)
+	for i := start; i < end; i++ {
+		flags, id, _, _, valid := decodeRecord(idx.data, idx.offset(i))
+		if !valid || flags&flagNetwork == 0 || (flags&flagAllow != 0) != allow {
+			continue
+		}
+
+		text := "||" + name + "^"
+		if allow {
+			text = "@@||" + name + "^"
+		}
+
+		return Rule{
+			Text:   text,
+			ListID: rules.ListID(id),
+		}, true
 	}
 
-	return idx.ruleAt(bestOff), true
+	return Rule{}, false
 }
 
 // domainStem returns the leading slice of host that can participate in a
@@ -188,185 +177,90 @@ func isURLFilterSeparator(c byte) (ok bool) {
 // order they were loaded.  The match is case-sensitive, which is how urlfilter
 // compares hosts-file names.  Subdomains do not match.
 func (idx *Index) MatchHosts(host string) (hosts []Host) {
-	if idx == nil || idx.slots == 0 || host == "" {
+	if idx == nil || idx.count == 0 || host == "" {
 		return nil
 	}
 
-	off, ok := idx.chain(host)
-	if !ok {
-		return nil
-	}
-
-	for off != 0 {
-		flags, id, next, valid := idx.recordHead(off)
-		if !valid {
-			break
+	start, end := idx.span(host)
+	for i := start; i < end; i++ {
+		flags, id, name, ips, valid := decodeRecord(idx.data, idx.offset(i))
+		if !valid || flags&flagNetwork != 0 {
+			continue
 		}
 
-		if flags&flagNetwork == 0 {
-			text, ip, okText := idx.hostTail(off, flags)
-			if okText {
-				hosts = append(hosts, Host{
-					Text:   text,
-					IP:     ip,
-					ListID: id,
-				})
-			}
+		for _, ip := range ips {
+			hosts = append(hosts, Host{
+				Text:   ip.String() + " " + string(name),
+				IP:     ip,
+				ListID: rules.ListID(id),
+			})
 		}
-
-		off = next
 	}
 
 	return hosts
 }
 
-// chain returns the first record of name, probing the open-addressed table.
-func (idx *Index) chain(name string) (off uint32, ok bool) {
-	hash := maphash.String(idx.seed, name)
-	mask := idx.slots - 1
-	slot := uint32(hash & uint64(mask))
+// span returns the offset-table range of records whose name equals name.
+func (idx *Index) span(name string) (start, end int) {
+	count := int(idx.count)
+	lo, hi := 0, count
+	for lo < hi {
+		mid := (lo + hi) / 2
+		got, ok := nameAt(idx.data, idx.offset(mid))
+		if !ok || bytesCompare(got, name) < 0 {
+			lo = mid + 1
 
-	for range idx.slots {
-		slotOff := headerSize + slot*slotSize
-		stored, has := idx.u64(slotOff)
-		recOff, hasOff := idx.u32(slotOff + 8)
-		if !has || !hasOff || recOff == 0 {
-			return 0, false
+			continue
 		}
 
-		if stored == hash && idx.nameIs(recOff, name) {
-			return recOff, true
-		}
-
-		slot = (slot + 1) & mask
+		hi = mid
 	}
 
-	return 0, false
-}
-
-// ruleAt decodes a domain rule.  off must point at a valid record.
-func (idx *Index) ruleAt(off uint32) (rule Rule) {
-	_, id, _, _ := idx.recordHead(off)
-	text, _, _ := idx.hostTail(off, 0)
-
-	return Rule{
-		Text:   text,
-		ListID: id,
-	}
-}
-
-// recordHead reads the fixed prefix of the record at off.
-func (idx *Index) recordHead(off uint32) (flags uint8, id rules.ListID, next uint32, ok bool) {
-	next, ok = idx.u32(off)
-	if !ok || int(off)+recPrefix > len(idx.data) {
-		return 0, 0, 0, false
-	}
-
-	flags = idx.data[off+4]
-	id = rules.ListID(binary.LittleEndian.Uint64(idx.data[off+5 : off+13]))
-
-	return flags, id, next, true
-}
-
-// nameIs reports whether the record at off stores name.
-func (idx *Index) nameIs(off uint32, name string) (ok bool) {
-	nameBytes, ok := idx.nameBytes(off)
-	if !ok || len(nameBytes) != len(name) {
-		return false
-	}
-
-	for i := range nameBytes {
-		if nameBytes[i] != name[i] {
-			return false
+	start = lo
+	for end = start; end < count; end++ {
+		got, ok := nameAt(idx.data, idx.offset(end))
+		if !ok || bytesCompare(got, name) != 0 {
+			break
 		}
 	}
 
-	return true
+	return start, end
 }
 
-// nameBytes returns the name stored in the record without copying.
-func (idx *Index) nameBytes(off uint32) (name []byte, ok bool) {
-	nameLenOff := off + 13
-	nameLen, ok := idx.u16(nameLenOff)
-	if !ok {
-		return nil, false
-	}
+// offset returns the absolute file offset of record i.
+func (idx *Index) offset(i int) (off uint32) {
+	pos := headerSize + i*4
 
-	start := nameLenOff + 2
-	end := start + uint32(nameLen)
-	if !idx.inRange(start, end) {
-		return nil, false
-	}
-
-	return idx.data[start:end], true
+	return binary.LittleEndian.Uint32(idx.data[pos : pos+4])
 }
 
-// hostTail reads the text and, when flags request it, the IP after the name.
-// flags may be zero when the caller only needs the text; the IP is then the
-// zero address.
-func (idx *Index) hostTail(off uint32, flags uint8) (text string, ip netip.Addr, ok bool) {
-	name, ok := idx.nameBytes(off)
-	if !ok {
-		return "", netip.Addr{}, false
+// bytesCompare compares name with a string without allocating.
+func bytesCompare(name []byte, host string) (cmp int) {
+	n := len(name)
+	if len(host) < n {
+		n = len(host)
 	}
 
-	pos := off + 15 + uint32(len(name))
-	if flags&flagHas4 != 0 {
-		if !idx.inRange(pos, pos+4) {
-			return "", netip.Addr{}, false
+	for i := range n {
+		if name[i] == host[i] {
+			continue
 		}
 
-		ip = netip.AddrFrom4([4]byte(idx.data[pos : pos+4]))
-		pos += 4
-	} else if flags&flagHas6 != 0 {
-		if !idx.inRange(pos, pos+16) {
-			return "", netip.Addr{}, false
+		if name[i] < host[i] {
+			return -1
 		}
 
-		ip = netip.AddrFrom16([16]byte(idx.data[pos : pos+16]))
-		pos += 16
+		return 1
 	}
 
-	textLen, ok := idx.u16(pos)
-	if !ok {
-		return "", netip.Addr{}, false
+	switch {
+	case len(name) < len(host):
+		return -1
+	case len(name) > len(host):
+		return 1
+	default:
+		return 0
 	}
-
-	start := pos + 2
-	end := start + uint32(textLen)
-	if !idx.inRange(start, end) {
-		return "", netip.Addr{}, false
-	}
-
-	return string(idx.data[start:end]), ip, true
-}
-
-func (idx *Index) u16(off uint32) (v uint16, ok bool) {
-	if !idx.inRange(off, off+2) {
-		return 0, false
-	}
-
-	return binary.LittleEndian.Uint16(idx.data[off : off+2]), true
-}
-
-func (idx *Index) u32(off uint32) (v uint32, ok bool) {
-	if !idx.inRange(off, off+4) {
-		return 0, false
-	}
-
-	return binary.LittleEndian.Uint32(idx.data[off : off+4]), true
-}
-
-func (idx *Index) u64(off uint32) (v uint64, ok bool) {
-	if !idx.inRange(off, off+8) {
-		return 0, false
-	}
-
-	return binary.LittleEndian.Uint64(idx.data[off : off+8]), true
-}
-
-func (idx *Index) inRange(start, end uint32) (ok bool) {
-	return start <= end && int(end) <= len(idx.data)
 }
 
 // asciiLower returns host in ASCII lowercase.  It allocates only when host

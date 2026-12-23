@@ -52,7 +52,7 @@ example.org##.banner
 
 	rule, ok = idx.MatchDomain("WWW.EXAMPLE.COM", false)
 	require.True(t, ok)
-	assert.Equal(t, "||Example.COM^", rule.Text)
+	assert.Equal(t, "||example.com^", rule.Text)
 
 	rule, ok = idx.MatchDomain("a.good.example.org", true)
 	require.True(t, ok)
@@ -89,7 +89,7 @@ example.org
 
 	hosts = idx.MatchHosts("www.google.com")
 	require.Len(t, hosts, 1)
-	assert.Equal(t, "216.239.38.120  google.com www.google.com   # comment", hosts[0].Text)
+	assert.Equal(t, "216.239.38.120 www.google.com", hosts[0].Text)
 	assert.Equal(t, netip.MustParseAddr("216.239.38.120"), hosts[0].IP)
 
 	_, ok := idx.MatchDomain("block.com", false)
