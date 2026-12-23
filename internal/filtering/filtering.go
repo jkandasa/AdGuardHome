@@ -4,14 +4,12 @@ package filtering
 import (
 	"context"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -23,6 +21,7 @@ import (
 	"github.com/AdguardTeam/AdGuardHome/internal/aghhttp"
 	"github.com/AdguardTeam/AdGuardHome/internal/aghos"
 	"github.com/AdguardTeam/AdGuardHome/internal/configmgr"
+	"github.com/AdguardTeam/AdGuardHome/internal/filtering/domainindex"
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering/rulelist"
 	"github.com/AdguardTeam/golibs/container"
 	"github.com/AdguardTeam/golibs/errors"
@@ -273,6 +272,13 @@ type DNSFilter struct {
 	rulesStorageAllow    *filterlist.RuleStorage
 	filteringEngineAllow *urlfilter.DNSEngine
 
+	// blockIndex holds plain domain and hosts rules from the blocklists.
+	// Everything else stays in filteringEngine.
+	blockIndex *domainindex.Index
+
+	// allowIndex holds plain domain and hosts rules from the allowlists.
+	allowIndex *domainindex.Index
+
 	safeSearch SafeSearch
 
 	// safeBrowsingChecker is the safe browsing hash-prefix checker.
@@ -471,6 +477,23 @@ func (d *DNSFilter) reset(ctx context.Context) {
 		if err := d.rulesStorageAllow.Close(); err != nil {
 			d.logger.ErrorContext(ctx, "closing allow rules storage", slogutil.KeyError, err)
 		}
+	}
+
+	d.closeIndex(ctx, d.blockIndex, "block")
+	d.closeIndex(ctx, d.allowIndex, "allow")
+	d.blockIndex = nil
+	d.allowIndex = nil
+}
+
+// closeIndex releases idx and logs a failure.  A nil index is ignored.
+func (d *DNSFilter) closeIndex(ctx context.Context, idx *domainindex.Index, name string) {
+	if idx == nil {
+		return
+	}
+
+	err := idx.Close()
+	if err != nil {
+		d.logger.ErrorContext(ctx, "closing domain index", "kind", name, slogutil.KeyError, err)
 	}
 }
 
@@ -724,96 +747,54 @@ func (d *DNSFilter) matchBlockedServicesRules(
 	return res, nil
 }
 
-//
-// Adding rule and matching against the rules
-//
+// initFiltering compiles blockFilters and allowFilters.  Plain domain and hosts
+// rules are stored in a compact index.  The remaining rules stay in urlfilter.
+func (d *DNSFilter) initFiltering(
+	ctx context.Context,
+	allowFilters []Filter,
+	blockFilters []Filter,
+) (err error) {
+	blockLists, blockIdx, err := compileFilters(blockFilters)
+	if err != nil {
+		return fmt.Errorf("compiling block filters: %w", err)
+	}
 
-func newRuleStorage(filters []Filter) (rs *filterlist.RuleStorage, err error) {
-	lists := make([]filterlist.Interface, 0, len(filters))
-	for _, f := range filters {
-		var rl filterlist.Interface
-		var skip bool
-		rl, skip, err = ruleListFromFilter(f)
-		if skip {
-			continue
+	allowLists, allowIdx, err := compileFilters(allowFilters)
+	if err != nil {
+		_ = blockIdx.Close()
+
+		return fmt.Errorf("compiling allow filters: %w", err)
+	}
+
+	defer func() {
+		if err == nil {
+			return
 		}
 
-		if err != nil {
-			// Don't wrap the error, because it's informative enough as is.
-			return nil, err
-		}
+		err = errors.Join(err, blockIdx.Close(), allowIdx.Close())
+	}()
 
-		lists = append(lists, rl)
-	}
-
-	rs, err = filterlist.NewRuleStorage(lists)
+	rulesStorage, err := filterlist.NewRuleStorage(blockLists)
 	if err != nil {
-		return nil, fmt.Errorf("creating rule storage: %w", err)
+		return fmt.Errorf("creating rule storage: %w", err)
 	}
 
-	return rs, nil
-}
-
-// ruleListFromFilter returns a rule list from a Filter.
-func ruleListFromFilter(f Filter) (rl filterlist.Interface, skip bool, err error) {
-	if len(f.Data) != 0 {
-		return filterlist.NewBytes(&filterlist.BytesConfig{
-			ID:             f.ID,
-			RulesText:      f.Data,
-			IgnoreCosmetic: true,
-		}), false, nil
-	}
-
-	if f.FilePath == "" {
-		return nil, true, nil
-	}
-
-	if runtime.GOOS == "windows" {
-		// On Windows we don't pass a file to urlfilter because it's
-		// difficult to update this file while it's being used.
-		var data []byte
-		data, err = os.ReadFile(f.FilePath)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, true, nil
-		} else if err != nil {
-			return nil, false, fmt.Errorf("reading filter content: %w", err)
-		}
-
-		return filterlist.NewBytes(&filterlist.BytesConfig{
-			ID:             f.ID,
-			RulesText:      data,
-			IgnoreCosmetic: true,
-		}), false, nil
-	}
-
-	rl, err = filterlist.NewFile(&filterlist.FileConfig{
-		ID:             f.ID,
-		Path:           f.FilePath,
-		IgnoreCosmetic: true,
-	})
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, true, nil
-	} else if err != nil {
-		return nil, false, fmt.Errorf("creating file rule list with %q: %w", f.FilePath, err)
-	}
-
-	return rl, false, nil
-}
-
-// Initialize urlfilter objects.
-func (d *DNSFilter) initFiltering(ctx context.Context, allowFilters, blockFilters []Filter) (err error) {
-	rulesStorage, err := newRuleStorage(blockFilters)
+	rulesStorageAllow, err := filterlist.NewRuleStorage(allowLists)
 	if err != nil {
-		return err
-	}
-
-	rulesStorageAllow, err := newRuleStorage(allowFilters)
-	if err != nil {
-		return err
+		return errors.Join(fmt.Errorf("creating allow rule storage: %w", err), rulesStorage.Close())
 	}
 
 	filteringEngine := urlfilter.NewDNSEngine(rulesStorage)
 	filteringEngineAllow := urlfilter.NewDNSEngine(rulesStorageAllow)
+
+	d.logger.InfoContext(
+		ctx,
+		"compiled filtering rules",
+		"block_simple", blockIdx.Len(),
+		"block_engine", filteringEngine.RulesCount(),
+		"allow_simple", allowIdx.Len(),
+		"allow_engine", filteringEngineAllow.RulesCount(),
+	)
 
 	func() {
 		d.engineLock.Lock()
@@ -824,12 +805,13 @@ func (d *DNSFilter) initFiltering(ctx context.Context, allowFilters, blockFilter
 		d.filteringEngine = filteringEngine
 		d.rulesStorageAllow = rulesStorageAllow
 		d.filteringEngineAllow = filteringEngineAllow
+		d.blockIndex = blockIdx
+		d.allowIndex = allowIdx
 	}()
 
-	// Make sure that the OS reclaims memory as soon as possible.
+	// The compiler allocated short-lived rule text.  Return it now so a filter
+	// refresh does not keep the previous peak.
 	debug.FreeOSMemory()
-
-	d.logger.DebugContext(ctx, "initialized filtering engine")
 
 	return nil
 }
@@ -960,16 +942,15 @@ func (d *DNSFilter) matchHost(
 	}
 
 	d.engineLock.RLock()
-	// Keep in mind that this lock must be held no just when calling Match() but
-	// also while using the rules returned by it.
-	//
-	// TODO(e.burkov):  Inspect if the above is true.
+	// Keep the lock until the result has copied every rule string it needs.
+	// Indexed rules are copied before they are returned.  urlfilter rules are
+	// only read while the lock is held.
 	defer d.engineLock.RUnlock()
 
-	if setts.ProtectionEnabled && d.filteringEngineAllow != nil {
-		dnsres, ok := d.filteringEngineAllow.MatchRequest(ufReq)
-		if ok {
-			return d.matchHostProcessAllowList(ctx, host, dnsres)
+	if setts.ProtectionEnabled {
+		res, ok, allowErr := d.matchAllow(ctx, host, ufReq)
+		if allowErr != nil || ok {
+			return res, allowErr
 		}
 	}
 
@@ -980,30 +961,17 @@ func (d *DNSFilter) matchHost(
 	dnsres, matchedEngine := d.filteringEngine.MatchRequest(ufReq)
 
 	// Check DNS rewrites first, because the API there is a bit awkward.
+	// Rewrites still apply when protection is disabled.
 	dnsRWRes := d.processDNSResultRewrites(dnsres, host)
 	if dnsRWRes.Reason != NotFilteredNotFound {
 		return dnsRWRes, nil
-	} else if !matchedEngine {
-		return Result{}, nil
 	}
 
 	if !setts.ProtectionEnabled {
-		// Don't check non-dnsrewrite filtering results.
 		return Result{}, nil
 	}
 
-	res = d.matchHostProcessDNSResult(rrtype, dnsres)
-	for _, r := range res.Rules {
-		d.logger.DebugContext(
-			ctx,
-			"found rule for host",
-			"host", host,
-			"rule", r.Text,
-			"filter_list_id", r.FilterListID,
-		)
-	}
-
-	return res, nil
+	return d.matchBlock(ctx, host, rrtype, dnsres, matchedEngine), nil
 }
 
 // makeResult returns a properly constructed Result.
