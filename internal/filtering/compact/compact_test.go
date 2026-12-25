@@ -175,3 +175,27 @@ func TestNew_memoryWarning(t *testing.T) {
 func TestRemoveTemp_missing(t *testing.T) {
 	assert.NoError(t, compact.RemoveTemp(filepath.Join(t.TempDir(), "missing")))
 }
+
+// TestNew_unreadableList checks that a list that can't be read doesn't affect
+// the other ones.
+func TestNew_unreadableList(t *testing.T) {
+	out := &bytes.Buffer{}
+	e, err := compact.New(t.Context(), &compact.Config{
+		Logger: slog.New(slog.NewTextHandler(out, nil)),
+		TmpDir: t.TempDir(),
+		Block: []compact.List{{
+			// Reading a directory fails.
+			ID:       1,
+			FilePath: t.TempDir(),
+		}, {
+			ID:   2,
+			Data: []byte("||blocked.example^\n"),
+		}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, e.Close()) })
+
+	_, ok := matchBlock(e, "blocked.example", dns.TypeA)
+	assert.True(t, ok)
+	assert.Equal(t, 1, bytes.Count(out.Bytes(), []byte("level=WARN")))
+}

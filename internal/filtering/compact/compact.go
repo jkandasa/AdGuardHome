@@ -91,12 +91,12 @@ func New(ctx context.Context, c *Config) (e *Engine, err error) {
 		_ = os.MkdirAll(c.TmpDir, aghos.DefaultPermDir)
 	}
 
-	block, blockFileErr, err := newRuleSet(c.Block, c.TmpDir)
+	block, blockFileErr, err := newRuleSet(ctx, c.Logger, c.Block, c.TmpDir)
 	if err != nil {
 		return nil, fmt.Errorf("compiling blocklists: %w", err)
 	}
 
-	allow, allowFileErr, err := newRuleSet(c.Allow, c.TmpDir)
+	allow, allowFileErr, err := newRuleSet(ctx, c.Logger, c.Allow, c.TmpDir)
 	if err != nil {
 		return nil, errors.WithDeferred(
 			fmt.Errorf("compiling allowlists: %w", err),
@@ -135,8 +135,13 @@ func New(ctx context.Context, c *Config) (e *Engine, err error) {
 }
 
 // newRuleSet compiles lists.  See [compileLists] about tmpDir and fileErr.
-func newRuleSet(lists []List, tmpDir string) (s *ruleSet, fileErr, err error) {
-	other, index, fileErr, err := compileLists(lists, tmpDir)
+func newRuleSet(
+	ctx context.Context,
+	logger *slog.Logger,
+	lists []List,
+	tmpDir string,
+) (s *ruleSet, fileErr, err error) {
+	other, index, fileErr, err := compileLists(ctx, logger, lists, tmpDir)
 	if err != nil {
 		// Don't wrap the error, because it's informative enough as is.
 		return nil, nil, err
@@ -270,14 +275,9 @@ func (e *Engine) MatchBlock(
 		return Match{Other: res}, true
 	}
 
-	// A matching $replace rule suppresses every basic network rule in
-	// urlfilter, including the ones that are in the index.
-	replaced := hasReplaceRule(res)
 	index, host := e.block.index, req.Hostname
-	if !replaced {
-		if r, isAllowed := index.MatchDomain(host, true); isAllowed {
-			return domainMatch(r, true), true
-		}
+	if r, isAllowed := index.MatchDomain(host, true); isAllowed {
+		return domainMatch(r, true), true
 	}
 
 	// A plain domain rule has no modifiers.  Any basic rule that stayed in
@@ -288,13 +288,16 @@ func (e *Engine) MatchBlock(
 		return Match{Other: res}, true
 	}
 
-	if !replaced {
-		if r, isBlocked := index.MatchDomain(host, false); isBlocked {
-			return domainMatch(r, false), true
-		}
+	if r, isBlocked := index.MatchDomain(host, false); isBlocked {
+		return domainMatch(r, false), true
 	}
 
 	if hosts := index.MatchHosts(host); len(hosts) > 0 {
+		// Some hosts rules are not supported by the index, for example the ones
+		// with IPv6 zones.
+		hosts = appendHosts(hosts, res.HostRulesV4)
+		hosts = appendHosts(hosts, res.HostRulesV6)
+
 		return Match{Rules: hostsRulesForType(req.DNSType, hosts)}, true
 	}
 
@@ -305,19 +308,17 @@ func (e *Engine) MatchBlock(
 	return Match{}, false
 }
 
-// hasReplaceRule reports whether dnsres contains a matching $replace rule.
-func hasReplaceRule(dnsres *urlfilter.DNSResult) (ok bool) {
-	if dnsres == nil {
-		return false
+// appendHosts appends the converted rules to hosts.
+func appendHosts(hosts []domainindex.Host, rs []*rules.HostRule) (res []domainindex.Host) {
+	for _, r := range rs {
+		hosts = append(hosts, domainindex.Host{
+			Text:   r.Text(),
+			IP:     r.IP,
+			ListID: r.GetFilterListID(),
+		})
 	}
 
-	for _, rule := range dnsres.NetworkRules {
-		if rule != nil && rule.IsOptionEnabled(rules.OptionReplace) {
-			return true
-		}
-	}
-
-	return false
+	return hosts
 }
 
 // domainMatch returns a match for one simple domain rule.

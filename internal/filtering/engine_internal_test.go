@@ -2,9 +2,12 @@ package filtering
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"testing"
 
+	"github.com/AdguardTeam/golibs/errors"
+	"github.com/AdguardTeam/urlfilter"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -66,6 +69,62 @@ func TestNew_engine(t *testing.T) {
 	}
 }
 
+// testEngine is a [ruleEngine] for tests that counts calls to Close.
+type testEngine struct {
+	closed int
+}
+
+// match implements the [ruleEngine] interface for *testEngine.
+func (e *testEngine) match(
+	_ context.Context,
+	_ *urlfilter.DNSRequest,
+	_ bool,
+) (res Result, err error) {
+	return Result{}, nil
+}
+
+// Close implements the [ruleEngine] interface for *testEngine.
+func (e *testEngine) Close() (err error) {
+	e.closed++
+
+	return nil
+}
+
+// TestDNSFilter_initEngine checks that engines are closed exactly once when they
+// are replaced, and that a failed build keeps the current one.
+func TestDNSFilter_initEngine(t *testing.T) {
+	d, _ := newForTest(t, &Config{DataDir: t.TempDir()}, nil)
+
+	var engines []*testEngine
+	var buildErr error
+	d.buildEngine = func(_ context.Context, _, _ []Filter) (e ruleEngine, err error) {
+		if buildErr != nil {
+			return nil, buildErr
+		}
+
+		te := &testEngine{}
+		engines = append(engines, te)
+
+		return te, nil
+	}
+
+	require.NoError(t, d.initFiltering(t.Context(), nil, nil))
+	require.NoError(t, d.initFiltering(t.Context(), nil, nil))
+	require.Len(t, engines, 2)
+	assert.Equal(t, 1, engines[0].closed)
+	assert.Equal(t, 0, engines[1].closed)
+
+	buildErr = errors.Error("test error")
+	assert.ErrorIs(t, d.initFiltering(t.Context(), nil, nil), buildErr)
+	assert.Equal(t, 0, engines[1].closed)
+	assert.Same(t, engines[1], d.engine)
+
+	d.Close()
+	d.Close()
+	assert.Equal(t, 1, engines[0].closed)
+	assert.Equal(t, 1, engines[1].closed)
+}
+
 // TestDNSFilter_engineParity checks that both engines return equal results with
 // allowlists, rewrites, and disabled protection, before and after a reload.
 func TestDNSFilter_engineParity(t *testing.T) {
@@ -82,6 +141,23 @@ func TestDNSFilter_engineParity(t *testing.T) {
 1.1.1.1 hosts.example
 ::1 hosts.example
 bare.example
+::1 zoned.example
+fe80::1%lo0 zoned.example
+||modallow.example^
+@@||modallow.example^$dnstype=A
+||wildallow.example^
+@@||*ildallow.example^
+||bad1.example^
+||bad1.example^$dnstype=AAAA,badfilter
+||bad2.example^
+@@||bad2.example^
+@@||bad2.example^$dnstype=AAAA,badfilter
+||bad3.example^
+||bad3.example^$denyallow=other.example,badfilter
+||bad4.example
+||bad4.example$badfilter,dnstype=A
+||bad5.example^
+||bad5.example^$badfilter,
 `),
 	}}
 	allow := []Filter{{
@@ -103,7 +179,9 @@ bare.example
 		"allowed.example", "sub.allowed.example", "open.example", "open.example.org",
 		"wild1.example", "important.example", "rewritten.example", "typed.example",
 		"hosts.example", "sub.hosts.example", "bare.example", "www.bare.example",
-		"allowhost.example", "re1.example", "other.example",
+		"allowhost.example", "re1.example", "other.example", "zoned.example",
+		"modallow.example", "a.wildallow.example", "bad1.example", "bad2.example",
+		"bad3.example", "bad4.example", "bad5.example",
 	}
 
 	for _, allowFilters := range [][]Filter{nil, allow} {

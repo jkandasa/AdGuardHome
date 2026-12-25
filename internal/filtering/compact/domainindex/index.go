@@ -46,7 +46,7 @@ type Rule struct {
 
 // Host is one hosts-file rule for a single hostname.
 type Host struct {
-	// Text is the original rule line, copied out of the index.
+	// Text is the rule text, rebuilt from the address and the name.
 	Text string
 
 	// IP is the address from that line.

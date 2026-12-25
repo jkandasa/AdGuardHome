@@ -117,16 +117,19 @@ func (lr *lineReader) next() (line []byte, err error) {
 	}
 }
 
-// badfilterTarget returns the simple rule cancelled by line.  Only a plain
-// "||domain^$badfilter", with or without "@@" and "^", cancels an indexed rule.
-// A badfilter with other modifiers does not, because it does not match a rule
-// that has no modifiers.
+// badfilterTarget returns the simple rule that line may cancel, which is
+// "||domain^", with or without "@@" and "^", for the same pattern with a
+// $badfilter modifier.
+//
+// Other modifiers are not checked, because urlfilter ignores some of them, such
+// as $dnstype, when it compares the rules.  Returning a rule that isn't cancelled
+// is safe, since it is then left to urlfilter, which decides.
 //
 // urlfilter rewrites a trailing "/*" to "^" before comparing $badfilter, so
 // "||domain/*$badfilter" cancels "||domain^".
 func badfilterTarget(line string) (target string, ok bool) {
 	pattern, opt, found := strings.Cut(line, "$")
-	if !found || strings.TrimSpace(opt) != "badfilter" {
+	if !found || !strings.Contains(opt, "badfilter") {
 		return "", false
 	}
 
