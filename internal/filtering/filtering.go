@@ -275,6 +275,13 @@ type DNSFilter struct {
 	rulesStorageAllow    *filterlist.RuleStorage
 	filteringEngineAllow *urlfilter.DNSEngine
 
+	// buildEngine creates engine.  If it is nil, the fields above are used
+	// instead.  See [engineEnv].
+	buildEngine engineBuilder
+
+	// engine is the current engine.  It is protected by engineLock.
+	engine ruleEngine
+
 	// storageMu protects storage and storageWorker.
 	storageMu *sync.Mutex
 
@@ -527,6 +534,8 @@ func (d *DNSFilter) Shutdown(ctx context.Context) (err error) {
 }
 
 func (d *DNSFilter) reset(ctx context.Context) {
+	d.closeEngine(ctx)
+
 	if d.rulesStorage != nil {
 		if err := d.rulesStorage.Close(); err != nil {
 			d.logger.ErrorContext(ctx, "closing rules storage", slogutil.KeyError, err)
@@ -868,6 +877,10 @@ func ruleListFromFilter(f Filter) (rl filterlist.Interface, skip bool, err error
 
 // Initialize urlfilter objects.
 func (d *DNSFilter) initFiltering(ctx context.Context, allowFilters, blockFilters []Filter) (err error) {
+	if d.buildEngine != nil {
+		return d.initEngine(ctx, allowFilters, blockFilters)
+	}
+
 	rulesStorage, err := newRuleStorage(blockFilters)
 	if err != nil {
 		return err
@@ -1032,6 +1045,10 @@ func (d *DNSFilter) matchHost(
 	// TODO(e.burkov):  Inspect if the above is true.
 	defer d.engineLock.RUnlock()
 
+	if d.engine != nil {
+		return d.engine.match(ctx, ufReq, setts.ProtectionEnabled)
+	}
+
 	if setts.ProtectionEnabled && d.filteringEngineAllow != nil {
 		dnsres, ok := d.filteringEngineAllow.MatchRequest(ufReq)
 		if ok {
@@ -1153,6 +1170,8 @@ func New(c *Config, blockFilters []Filter) (d *DNSFilter, err error) {
 			return nil, fmt.Errorf("initializing blocked services: %w", err)
 		}
 	}
+
+	d.setEngineBuilder(ctx)
 
 	if blockFilters != nil {
 		err = d.initFiltering(ctx, nil, blockFilters)

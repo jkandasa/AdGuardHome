@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,7 +149,8 @@ func TestDNSFilter_CheckHost_hostRules(t *testing.T) {
 
 	require.Len(t, res.Rules, 1)
 
-	assert.Equal(t, "::1  ipv6.com", res.Rules[0].Text)
+	// Engines may normalize the spaces in the rule text.
+	assert.Equal(t, []string{"::1", "ipv6.com"}, strings.Fields(res.Rules[0].Text))
 	assert.Empty(t, res.Rules[0].IP)
 
 	// Two IPv4, both must be returned.
