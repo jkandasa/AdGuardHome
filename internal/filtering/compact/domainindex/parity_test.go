@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AdguardTeam/AdGuardHome/internal/filtering/domainindex"
+	"github.com/AdguardTeam/AdGuardHome/internal/filtering/compact/domainindex"
 	"github.com/AdguardTeam/urlfilter"
 	"github.com/AdguardTeam/urlfilter/filterlist"
 	"github.com/stretchr/testify/assert"

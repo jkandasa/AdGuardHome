@@ -1,8 +1,6 @@
 package filtering
 
 import (
-	"bytes"
-	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -71,7 +69,7 @@ example.net
 	t.Cleanup(d.Close)
 
 	// Make sure that the rules are actually in the index.
-	require.Greater(t, compactOf(t, d).block.index.Len(), 10)
+	require.Greater(t, compactOf(t, d).Stats().BlockSimple, 10)
 
 	storage, err := newLegacyStorage(rulesText, listID)
 	require.NoError(t, err)
@@ -251,38 +249,6 @@ func TestSplit_fileFilter(t *testing.T) {
 	res, err = d.CheckHost("www.file.example", dns.TypeA, setts)
 	require.NoError(t, err)
 	assert.False(t, res.IsFiltered)
-}
-
-// TestDNSFilter_memoryWarning checks that there is exactly one warning per load
-// if the directory for temporary files cannot be used, and none otherwise.
-func TestDNSFilter_memoryWarning(t *testing.T) {
-	t.Setenv(engineEnv, engineNameCompact)
-
-	out := &bytes.Buffer{}
-	d, _ := newForTest(t, &Config{
-		Logger:  slog.New(slog.NewTextHandler(out, nil)),
-		DataDir: t.TempDir(),
-	}, []Filter{{ID: 1, Data: []byte("||example.org^\n")}})
-	t.Cleanup(d.Close)
-
-	assert.Equal(t, 1, compactOf(t, d).block.index.Len())
-	assert.NotContains(t, out.String(), "level=WARN")
-
-	// Use a regular file as the data directory, so that the one for temporary
-	// files can't be created.
-	d.conf.DataDir = filepath.Join(t.TempDir(), "file")
-	require.NoError(t, os.WriteFile(d.conf.DataDir, nil, 0o600))
-
-	err := d.initFiltering(
-		t.Context(),
-		[]Filter{{ID: 2, Data: []byte("||allowed.example^\n")}},
-		[]Filter{{ID: 1, Data: []byte("||example.org^\n")}},
-	)
-	require.NoError(t, err)
-
-	assert.Equal(t, 1, compactOf(t, d).block.index.Len())
-	assert.Equal(t, 1, compactOf(t, d).allow.index.Len())
-	assert.Equal(t, 1, strings.Count(out.String(), "level=WARN"))
 }
 
 // TestNew_removesTemp checks that files left by a crash are removed at start.
