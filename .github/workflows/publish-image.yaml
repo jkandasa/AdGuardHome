@@ -1,0 +1,109 @@
+# Publish a multi-arch image of this branch to GitHub Container Registry.
+#
+# The upstream release workflow only publishes from AdGuardSoftwareLimited.
+# This file runs on jkandasa/AdGuardHome for pluggable-filtering-engine.
+name: Publish container image
+
+on:
+  push:
+    branches:
+      - pluggable-filtering-engine
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  CLIENT_DIR: client_v2
+  DIST_DIR: dist
+  GO_VERSION: "1.27.5"
+  NODE_VERSION: "24"
+  # GHCR requires a lowercase image name.
+  IMAGE: ghcr.io/jkandasa/adguardhome
+
+jobs:
+  publish:
+    if: github.repository == 'jkandasa/AdGuardHome'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: client_v2/package-lock.json
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Linux release binaries
+        run: |
+          #!/bin/sh
+          set -e -f -u -x
+
+          # VERSION skips scripts/make/version.sh, which needs origin/master.
+          # SIGN=0 skips the AdGuard GPG key.  Do not pass -j; this Makefile
+          # breaks under parallel make.
+          make \
+              SIGN=0 \
+              VERBOSE=1 \
+              VERSION=v0.0.0-github \
+              ARCH='386 amd64 arm arm64 ppc64le' \
+              OS=linux \
+              build-release
+
+      - name: Publish multi-arch image
+        env:
+          IMAGE: ${{ env.IMAGE }}
+        run: |
+          #!/bin/sh
+          set -e -f -u -x
+
+          dist_docker="${DIST_DIR}/docker"
+          mkdir -p "${dist_docker}"
+
+          # Names match docker/build.Dockerfile.  The trailing underscore is
+          # the empty TARGETVARIANT on non-ARM platforms.
+          cp "${DIST_DIR}/AdGuardHome_linux_386/AdGuardHome/AdGuardHome" \
+              "${dist_docker}/AdGuardHome_linux_386_"
+          cp "${DIST_DIR}/AdGuardHome_linux_amd64/AdGuardHome/AdGuardHome" \
+              "${dist_docker}/AdGuardHome_linux_amd64_"
+          cp "${DIST_DIR}/AdGuardHome_linux_arm64/AdGuardHome/AdGuardHome" \
+              "${dist_docker}/AdGuardHome_linux_arm64_"
+          cp "${DIST_DIR}/AdGuardHome_linux_arm_6/AdGuardHome/AdGuardHome" \
+              "${dist_docker}/AdGuardHome_linux_arm_v6"
+          cp "${DIST_DIR}/AdGuardHome_linux_arm_7/AdGuardHome/AdGuardHome" \
+              "${dist_docker}/AdGuardHome_linux_arm_v7"
+          cp "${DIST_DIR}/AdGuardHome_linux_ppc64le/AdGuardHome/AdGuardHome" \
+              "${dist_docker}/AdGuardHome_linux_ppc64le_"
+
+          sha="$(git rev-parse --short HEAD)"
+          build_date="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+
+          docker buildx build \
+              --build-arg BUILD_DATE="${build_date}" \
+              --build-arg DIST_DIR="${DIST_DIR}" \
+              --build-arg VCS_REF="${GITHUB_SHA}" \
+              --build-arg VERSION=v0.0.0-github \
+              --platform linux/386,linux/amd64,linux/arm/v6,linux/arm/v7,linux/arm64,linux/ppc64le \
+              --tag "${IMAGE}:pluggable-filtering-engine" \
+              --tag "${IMAGE}:sha-${sha}" \
+              --push \
+              --file ./docker/build.Dockerfile \
+              .

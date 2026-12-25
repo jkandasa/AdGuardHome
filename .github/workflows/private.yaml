@@ -142,10 +142,8 @@
           # Windows and run them here.
         'shell': 'bash'
 'name': 'Lint and test workflow (private)'
+# Disabled.  publish-image.yaml is the only workflow that should run.
 'on':
-  'push':
-    'branches':
-      - '*'
   'workflow_dispatch':
     'inputs':
       'cache_buster':
