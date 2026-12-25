@@ -5,6 +5,7 @@ package domainindex
 import (
 	"fmt"
 	"math"
+	"os"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -55,4 +56,10 @@ func mmapFree(data []byte) (err error) {
 	}
 
 	return windows.UnmapViewOfFile(uintptr(unsafe.Pointer(&data[0])))
+}
+
+// mmapFile is not supported on this OS, because a mapped file cannot be removed
+// or because there is no mapping at all.  The caller copies the data instead.
+func mmapFile(_ *os.File, _ int) (data []byte, err error) {
+	return nil, errNoFileMapping
 }

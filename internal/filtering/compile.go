@@ -1,7 +1,9 @@
 package filtering
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 
@@ -13,77 +15,84 @@ import (
 // compileFilters splits filters into a compact domain index and the rule lists
 // that still need urlfilter.  Simple "||domain^", "@@||domain^", and hosts-file
 // lines go into the index.  Modifiers, regular expressions, and other syntax
-// stay in the returned lists.
+// stay in the returned lists.  tmpDir is the directory for the index and its
+// temporary files; if it is not writable, they are kept in memory.
+// In that case, fileErr is the reason.
 func compileFilters(
 	filters []Filter,
-) (lists []filterlist.Interface, idx *domainindex.Index, err error) {
+	tmpDir string,
+) (lists []filterlist.Interface, idx *domainindex.Index, fileErr, err error) {
 	if len(filters) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
-	// Scan twice so only one list is in memory at a time.  The first pass
-	// records $badfilter targets; the second pass builds the index.
+	// Read the lists twice instead of keeping them in memory.  The first pass
+	// records $badfilter targets, which may be in any list.
 	var excluded map[string]struct{}
 	for _, flt := range filters {
-		var data []byte
-		data, err = readFilter(flt)
-		if err != nil {
-			return nil, nil, err
-		}
+		err = readFilter(flt, func(r io.Reader) (err error) {
+			excluded, err = domainindex.CollectExcluded(r, excluded)
 
-		excluded = domainindex.CollectExcluded(data, excluded)
+			return err
+		})
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 
-	builder := domainindex.NewBuilder(excluded)
+	builder := domainindex.NewBuilder(excluded, tmpDir)
+	defer builder.Close()
+
 	for _, flt := range filters {
-		var data []byte
-		data, err = readFilter(flt)
+		var rest []byte
+		err = readFilter(flt, func(r io.Reader) (err error) {
+			rest, err = builder.Consume(flt.ID, r)
+
+			return err
+		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
-		if len(data) == 0 {
-			continue
-		}
-
-		complex := builder.Consume(flt.ID, data)
-		if len(complex) == 0 {
+		if len(rest) == 0 {
 			continue
 		}
 
 		lists = append(lists, filterlist.NewBytes(&filterlist.BytesConfig{
-			ID:             flt.ID,
-			RulesText:      complex,
+			ID: flt.ID,
+			// Don't retain the spare capacity.
+			RulesText:      bytes.Clone(rest),
 			IgnoreCosmetic: true,
 		}))
 	}
 
 	idx, err = builder.Build()
 	if err != nil {
-		return nil, nil, fmt.Errorf("building domain index: %w", err)
+		return nil, nil, nil, fmt.Errorf("building domain index: %w", err)
 	}
 
-	return lists, idx, nil
+	return lists, idx, builder.FileErr(), nil
 }
 
-// readFilter returns the rule-list bytes for flt.  A missing file is an empty
-// list, matching the previous loader.
-func readFilter(flt Filter) (data []byte, err error) {
-	if len(flt.Data) != 0 {
-		return flt.Data, nil
-	}
+// readFilter calls read with the contents of flt.  A missing file is an empty
+// list.
+func readFilter(flt Filter, read func(r io.Reader) (err error)) (err error) {
+	defer func() { err = errors.Annotate(err, "reading filter %d: %w", flt.ID) }()
 
-	if flt.FilePath == "" {
-		return nil, nil
+	if len(flt.Data) != 0 {
+		return read(bytes.NewReader(flt.Data))
+	} else if flt.FilePath == "" {
+		return nil
 	}
 
 	// #nosec G304 -- FilePath is a filter location chosen by the configuration.
-	data, err = os.ReadFile(flt.FilePath)
+	f, err := os.Open(flt.FilePath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil
 	} else if err != nil {
-		return nil, fmt.Errorf("reading filter file %q: %w", flt.FilePath, err)
+		return err
 	}
+	defer func() { err = errors.WithDeferred(err, f.Close()) }()
 
-	return data, nil
+	return read(f)
 }

@@ -2,6 +2,7 @@
 package filtering
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -754,12 +755,19 @@ func (d *DNSFilter) initFiltering(
 	allowFilters []Filter,
 	blockFilters []Filter,
 ) (err error) {
-	blockLists, blockIdx, err := compileFilters(blockFilters)
+	// Keep temporary files next to the filters, since the system-wide directory
+	// for them is often in memory.
+	tmpDir := ""
+	if d.conf.DataDir != "" {
+		tmpDir = filepath.Join(d.conf.DataDir, filterDir)
+	}
+
+	blockLists, blockIdx, blockFileErr, err := compileFilters(blockFilters, tmpDir)
 	if err != nil {
 		return fmt.Errorf("compiling block filters: %w", err)
 	}
 
-	allowLists, allowIdx, err := compileFilters(allowFilters)
+	allowLists, allowIdx, allowFileErr, err := compileFilters(allowFilters, tmpDir)
 	if err != nil {
 		_ = blockIdx.Close()
 
@@ -773,6 +781,16 @@ func (d *DNSFilter) initFiltering(
 
 		err = errors.Join(err, blockIdx.Close(), allowIdx.Close())
 	}()
+
+	if fileErr := cmp.Or(blockFileErr, allowFileErr); fileErr != nil {
+		d.logger.WarnContext(
+			ctx,
+			"cannot use files for filtering rules; keeping them in memory, which takes much "+
+				"more of it; check permissions and free space",
+			"dir", tmpDir,
+			slogutil.KeyError, fileErr,
+		)
+	}
 
 	rulesStorage, err := filterlist.NewRuleStorage(blockLists)
 	if err != nil {
@@ -798,6 +816,8 @@ func (d *DNSFilter) initFiltering(
 		"block_engine", filteringEngine.RulesCount(),
 		"allow_simple", allowIdx.Len(),
 		"allow_engine", filteringEngineAllow.RulesCount(),
+		"index_bytes", blockIdx.Size()+allowIdx.Size(),
+		"block_index_on_disk", blockIdx.IsFileBacked(),
 	)
 
 	func() {
@@ -1059,6 +1079,18 @@ func New(c *Config, blockFilters []Filter) (d *DNSFilter, err error) {
 		}
 	}
 
+	err = os.MkdirAll(filepath.Join(d.conf.DataDir, filterDir), aghos.DefaultPermDir)
+	if err != nil {
+		d.Close()
+
+		return nil, fmt.Errorf("making filtering directory: %w", err)
+	}
+
+	err = domainindex.RemoveTemp(filepath.Join(d.conf.DataDir, filterDir))
+	if err != nil {
+		d.logger.WarnContext(ctx, "removing old temporary files", slogutil.KeyError, err)
+	}
+
 	if blockFilters != nil {
 		err = d.initFiltering(ctx, nil, blockFilters)
 		if err != nil {
@@ -1066,13 +1098,6 @@ func New(c *Config, blockFilters []Filter) (d *DNSFilter, err error) {
 
 			return nil, fmt.Errorf("initializing filtering subsystem: %w", err)
 		}
-	}
-
-	err = os.MkdirAll(filepath.Join(d.conf.DataDir, filterDir), aghos.DefaultPermDir)
-	if err != nil {
-		d.Close()
-
-		return nil, fmt.Errorf("making filtering directory: %w", err)
 	}
 
 	d.loadFilters(ctx, d.conf.Filters)

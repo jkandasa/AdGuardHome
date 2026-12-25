@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -590,15 +591,23 @@ example.net
 @@||badallow.example^
 @@||badallow.example/*$badfilter
 ||badallow.example^
+0.0.0.0 nbsp.example 
+||wide-space.example^　
 `
+	// Use an ID like the ones that [idGenerator] assigns.
+	const listID rules.ListID = 1_766_600_000
+
 	filters := []Filter{{
-		ID:   4,
+		ID:   listID,
 		Data: []byte(rulesText),
 	}}
 	d, setts := newForTest(t, nil, filters)
 	t.Cleanup(d.Close)
 
-	storage, err := newLegacyStorage(rulesText, 4)
+	// Make sure that the rules are actually in the index.
+	require.Greater(t, d.blockIndex.Len(), 10)
+
+	storage, err := newLegacyStorage(rulesText, listID)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, storage.Close()) })
 
@@ -656,6 +665,8 @@ example.net
 		"www.badstar.example",
 		"badallow.example",
 		"www.badallow.example",
+		"nbsp.example",
+		"wide-space.example",
 	}
 	qtypes := []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeTXT}
 
@@ -958,4 +969,45 @@ func BenchmarkSafeBrowsing_parallel(b *testing.B) {
 	//	pkg: github.com/AdguardTeam/AdGuardHome/internal/filtering
 	//	cpu: Apple M3
 	//	BenchmarkSafeBrowsing_parallel-8   	 1040792	      1076 ns/op	    1472 B/op	      43 allocs/op
+}
+
+// TestDNSFilter_memoryWarning checks that there is exactly one warning per load
+// if the directory for temporary files cannot be used, and none otherwise.
+func TestDNSFilter_memoryWarning(t *testing.T) {
+	out := &bytes.Buffer{}
+	d, _ := newForTest(t, &Config{
+		Logger:  slog.New(slog.NewTextHandler(out, nil)),
+		DataDir: t.TempDir(),
+	}, []Filter{{ID: 1, Data: []byte("||example.org^\n")}})
+	t.Cleanup(d.Close)
+
+	assert.Equal(t, 1, d.blockIndex.Len())
+	assert.NotContains(t, out.String(), "level=WARN")
+
+	d.conf.DataDir = filepath.Join(t.TempDir(), "missing")
+	err := d.initFiltering(
+		t.Context(),
+		[]Filter{{ID: 2, Data: []byte("||allowed.example^\n")}},
+		[]Filter{{ID: 1, Data: []byte("||example.org^\n")}},
+	)
+	require.NoError(t, err)
+
+	assert.Equal(t, 1, d.blockIndex.Len())
+	assert.Equal(t, 1, d.allowIndex.Len())
+	assert.Equal(t, 1, strings.Count(out.String(), "level=WARN"))
+}
+
+// TestNew_removesTemp checks that files left by a crash are removed at start.
+func TestNew_removesTemp(t *testing.T) {
+	dataDir := t.TempDir()
+	dir := filepath.Join(dataDir, filterDir)
+	require.NoError(t, os.Mkdir(dir, 0o700))
+
+	name := filepath.Join(dir, ".domainindex-123.tmp")
+	require.NoError(t, os.WriteFile(name, nil, 0o600))
+
+	d, _ := newForTest(t, &Config{DataDir: dataDir}, nil)
+	t.Cleanup(d.Close)
+
+	assert.NoFileExists(t, name)
 }

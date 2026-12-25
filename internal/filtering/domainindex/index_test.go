@@ -2,6 +2,8 @@ package domainindex_test
 
 import (
 	"net/netip"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/AdguardTeam/AdGuardHome/internal/filtering/domainindex"
@@ -13,16 +15,17 @@ import (
 func buildIndex(t *testing.T, listID rules.ListID, text string) (idx *domainindex.Index) {
 	t.Helper()
 
-	excluded := domainindex.CollectExcluded([]byte(text), nil)
-	builder := domainindex.NewBuilder(excluded)
-	complex := builder.Consume(listID, []byte(text))
-	idx, err := builder.Build()
+	excluded, err := domainindex.CollectExcluded(strings.NewReader(text), nil)
+	require.NoError(t, err)
+
+	builder := domainindex.NewBuilder(excluded, t.TempDir())
+	t.Cleanup(builder.Close)
+	_, err = builder.Consume(listID, strings.NewReader(text))
+	require.NoError(t, err)
+
+	idx, err = builder.Build()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, idx.Close()) })
-
-	// Keep complex referenced so a test can ask for it via the returned pair
-	// when needed.  Most tests only check the index.
-	_ = complex
 
 	return idx
 }
@@ -102,9 +105,14 @@ func TestIndex_badfilterStaysOut(t *testing.T) {
 ||blocked.example^$badfilter
 ||kept.example^
 `
-	excluded := domainindex.CollectExcluded([]byte(rulesText), nil)
-	builder := domainindex.NewBuilder(excluded)
-	complex := builder.Consume(1, []byte(rulesText))
+	excluded, err := domainindex.CollectExcluded(strings.NewReader(rulesText), nil)
+	require.NoError(t, err)
+
+	builder := domainindex.NewBuilder(excluded, t.TempDir())
+	t.Cleanup(builder.Close)
+	rest, err := builder.Consume(1, strings.NewReader(rulesText))
+	require.NoError(t, err)
+
 	idx, err := builder.Build()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, idx.Close()) })
@@ -116,9 +124,9 @@ func TestIndex_badfilterStaysOut(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "||kept.example^", rule.Text)
 
-	assert.Contains(t, string(complex), "||blocked.example^")
-	assert.Contains(t, string(complex), "$badfilter")
-	assert.NotContains(t, string(complex), "||kept.example^")
+	assert.Contains(t, string(rest), "||blocked.example^")
+	assert.Contains(t, string(rest), "$badfilter")
+	assert.NotContains(t, string(rest), "||kept.example^")
 }
 
 func TestIndex_badfilterSlash(t *testing.T) {
@@ -183,6 +191,7 @@ func TestIndex_domainPattern(t *testing.T) {
 	}
 
 	misses := []string{
+		".example.org",
 		"foo*bar.example.org",
 		"foo%bar.example.org",
 		"foo+bar.example.org",
@@ -201,7 +210,7 @@ func TestIndex_domainPattern(t *testing.T) {
 func TestIndex_manyDomains(t *testing.T) {
 	var text string
 	for i := range 2000 {
-		text += "||d" + itoa(i) + ".example^\n"
+		text += "||d" + strconv.Itoa(i) + ".example^\n"
 	}
 
 	idx := buildIndex(t, 3, text)
@@ -215,18 +224,19 @@ func TestIndex_manyDomains(t *testing.T) {
 	assert.False(t, ok)
 }
 
-func itoa(n int) (s string) {
-	if n == 0 {
-		return "0"
-	}
+// TestBuilder_lines checks a line longer than the read buffer, CRLF endings,
+// and a last line without a newline.
+func TestBuilder_lines(t *testing.T) {
+	longHosts := "0.0.0.0 " + strings.Repeat("h.example ", 8000) + "end.example"
+	idx := buildIndex(t, 1, "! comment\r\n||example.org^\r\n"+longHosts+"\r\n||last.example^")
 
-	var buf [16]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
+	assert.Equal(t, 4, idx.Len())
+	assert.Len(t, idx.MatchHosts("h.example"), 1)
+	assert.Len(t, idx.MatchHosts("end.example"), 1)
 
-	return string(buf[i:])
+	_, ok := idx.MatchDomain("www.example.org", false)
+	assert.True(t, ok)
+
+	_, ok = idx.MatchDomain("last.example", false)
+	assert.True(t, ok)
 }

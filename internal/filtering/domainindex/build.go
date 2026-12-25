@@ -1,645 +1,573 @@
 package domainindex
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
+	"container/heap"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"math"
 	"net/netip"
-	"sort"
+	"slices"
 
+	"github.com/AdguardTeam/golibs/errors"
 	"github.com/AdguardTeam/urlfilter/rules"
 )
 
-// headerSize is the index header: magic, version, count, reserved.
-const headerSize = 16
-
-// recFixed is the fixed prefix of a record: name length, flags, list ID, IP count.
-const recFixed = 7
-
 const (
-	indexMagic   uint32 = 0x43484741 // 'AGHC'
-	indexVersion uint32 = 3
+	// runSize is the size of the buffer rules are collected in.  A full buffer
+	// is sorted and written out as a run, so runSize, and not the number of
+	// rules, defines how much memory a build takes.
+	runSize = 2 << 20
+
+	// ioBufSize is the size of the write buffers and of the read buffer of
+	// each run.  It must be greater than maxRecordLen.
+	ioBufSize = 16 << 10
+
+	// blockSize is the number of records per block.  The first record of a
+	// block has its complete name, so lookups search the blocks and then scan.
+	blockSize = 32
 )
 
-// blockSize is how many sorted rules share one full key in the block index.
-// Lookup binary-searches the block leaders, then scans one block.
-const blockSize = 32
-
-// prefixFull marks a block leader whose suffix is the whole reversed name.
-const prefixFull = 255
-
-// packedFixed is prefix, suffix length, flags, list id, and IP count.
-const packedFixed = 6
-
-// Record flags.  Hosts rules have neither bit set.
+// Raw record layout in the collecting buffer: name length, class, list ID, IPv6
+// form of the address, reversed name.
 const (
-	flagAllow uint8 = 1 << iota
-	flagNetwork
+	rawClassPos = 1
+	rawIDPos    = 2
+	rawIPPos    = rawIDPos + 8
+	rawNamePos  = rawIPPos + 16
 )
 
-// maxNameLen is the longest name stored in the index.  Longer lines stay on
-// the urlfilter engine.  A domain name is at most 253 bytes.
-const maxNameLen = 255
+// rawIs4 is set in the class byte of a raw record with an IPv4 address.
+const rawIs4 = 0x80
 
-// Builder collects simple rules and compiles them into an [Index].
+// Builder collects simple rules and compiles them into an [Index].  Memory use
+// does not depend on the number of rules as long as dir is writable.
 type Builder struct {
 	// excluded contains trimmed rule texts cancelled by a simple $badfilter
 	// rule.  Those lines stay on the urlfilter engine so the negation still
 	// applies.  It may be nil.
 	excluded map[string]struct{}
 
-	recs bytes.Buffer
+	// dir is the directory for temporary files.
+	dir string
+
+	// raw contains the rules collected since the last run was written.
+	raw []byte
+
+	// offs are the offsets of the records in raw.
 	offs []uint32
 
-	// slots maps a network-rule name to its raw record offset plus one.
-	// Duplicate plain rules from stacked lists are dropped here, so the
-	// buffer never holds a second copy.  It is build scratch, not part of
-	// the finished index.
-	slots []uint32
-	mask  uint32
-	nets  int
+	// spool contains the sorted runs.  It is nil until there is one.
+	spool *spool
+
+	// runEnds are the end offsets of the runs in spool.
+	runEnds []int64
+
+	// ipText and ip are the last parsed address.  Hosts files repeat the same
+	// one on every line.
+	ipText []byte
+	ip     netip.Addr
+
+	// fileErr is the first reason for keeping data in memory.
+	fileErr error
 }
 
 // NewBuilder returns a builder.  excluded is the set of simple rule texts that
-// must not be indexed because a "$badfilter" rule cancels them.  It may be nil.
-func NewBuilder(excluded map[string]struct{}) (b *Builder) {
+// must not be indexed because a "$badfilter" rule cancels them; it may be nil.
+// dir is an existing directory for temporary files.  If it is empty, everything
+// is kept in memory.  b must be closed.
+func NewBuilder(excluded map[string]struct{}, dir string) (b *Builder) {
 	return &Builder{
 		excluded: excluded,
+		dir:      dir,
 	}
 }
 
-// Consume splits data into simple rules, which it keeps, and the remaining
-// rule text, which the caller passes to urlfilter.  Comments and cosmetic
-// rules are dropped.  listID is stored with every simple rule from data.
-func (b *Builder) Consume(listID rules.ListID, data []byte) (complex []byte) {
-	var rest bytes.Buffer
+// Close releases the resources of the builder.  It doesn't affect the index.
+func (b *Builder) Close() {
+	b.raw, b.offs, b.runEnds = nil, nil, nil
+	if b.spool != nil {
+		b.spool.Close()
+		b.spool = nil
+	}
+}
 
-	for len(data) > 0 {
+// FileErr returns the reason why the rules or the index had to be kept in memory
+// instead of files, or nil if they did not.  It should be called after Build.
+func (b *Builder) FileErr() (err error) {
+	return b.fileErr
+}
+
+// noteFileErr saves the error of s for [Builder.FileErr].
+func (b *Builder) noteFileErr(s *spool) {
+	if b.fileErr == nil {
+		b.fileErr = s.fileErr
+	}
+}
+
+// Consume reads rules from r, keeps the simple ones, and returns the text of
+// the remaining ones, which the caller passes to urlfilter.  Comments and
+// cosmetic rules are dropped.  listID is stored with every simple rule.
+func (b *Builder) Consume(listID rules.ListID, r io.Reader) (rest []byte, err error) {
+	lr := newLineReader(r)
+	for {
 		var line []byte
-		line, data, _ = bytes.Cut(data, []byte{'\n'})
-		line = bytes.TrimSuffix(line, []byte{'\r'})
+		line, err = lr.next()
+		if err == io.EOF {
+			return rest, nil
+		} else if err != nil {
+			return nil, err
+		}
 
-		trimmed := trimASCII(line)
-		if len(trimmed) == 0 {
+		line = bytes.TrimSpace(line)
+		if isSkippable(line) {
 			continue
 		}
 
-		if isSkippableBytes(trimmed) {
-			continue
+		ok := false
+		if !b.isExcluded(line) {
+			ok, err = b.add(uint64(listID), line)
+			if err != nil {
+				return nil, err
+			}
 		}
 
-		if b.excludedHit(trimmed) || !b.addBytes(listID, trimmed) {
-			rest.Write(trimmed)
-			rest.WriteByte('\n')
+		if !ok {
+			rest = append(rest, line...)
+			rest = append(rest, '\n')
 		}
 	}
-
-	return rest.Bytes()
 }
 
-// excludedHit reports whether line is cancelled by $badfilter.  The map is
-// empty for almost every list, so the string copy happens only then.
-func (b *Builder) excludedHit(line []byte) (ok bool) {
-	if len(b.excluded) == 0 {
-		return false
-	}
-
+// isExcluded reports whether line is cancelled by $badfilter.
+func (b *Builder) isExcluded(line []byte) (ok bool) {
 	_, ok = b.excluded[string(line)]
 
 	return ok
 }
 
-// addBytes indexes one line without copying it.  It reports whether the line
-// was a simple rule and was stored.
-func (b *Builder) addBytes(listID rules.ListID, text []byte) (ok bool) {
-	if len(text) == 0 || listID > math.MaxUint16 {
-		return false
-	}
-
-	if hosts, ip, isHost := parseHostBytes(text); isHost {
-		for _, host := range hosts {
-			if len(host) == 0 || len(host) > maxNameLen {
-				return false
-			}
+// add stores the rule in line.  ok is false if it is not a simple rule.
+func (b *Builder) add(id uint64, line []byte) (ok bool, err error) {
+	if domain, allow, isDomain := parseDomain(line); isDomain {
+		c := classBlock
+		if allow {
+			c = classAllow
 		}
 
-		for _, host := range hosts {
-			b.append(host, 0, uint32(listID), []netip.Addr{ip})
+		return true, b.addName(domain, c, id, netip.Addr{})
+	}
+
+	addr, names := splitHosts(line)
+	if len(addr) == 0 {
+		return false, nil
+	}
+
+	if len(names) == 0 {
+		if !isDomainName(addr) {
+			return false, nil
 		}
 
-		return true
+		return true, b.addName(addr, classHosts, id, netip.IPv4Unspecified())
 	}
 
-	domain, flags, isDomain := parseDomainBytes(text)
-	if !isDomain || len(domain) > maxNameLen {
-		return false
+	ip, ok := b.parseIP(addr)
+	if !ok {
+		return false, nil
 	}
 
-	domain = lowerASCII(domain)
-	b.append(domain, flags|flagNetwork, uint32(listID), nil)
+	// Check all names first, since a line must not be stored partially.
+	for name, rest := splitSpace(names); len(name) > 0; name, rest = splitSpace(rest) {
+		if len(name) > maxNameLen {
+			return false, nil
+		}
+	}
 
-	return true
+	for name, rest := splitSpace(names); len(name) > 0; name, rest = splitSpace(rest) {
+		err = b.addName(name, classHosts, id, ip)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	return true, nil
 }
 
-// lowerASCII returns domain in ASCII lowercase, copying only when needed.
-func lowerASCII(domain []byte) (lower []byte) {
-	for _, c := range domain {
-		if c < 'A' || c > 'Z' {
-			continue
-		}
-
-		lower = bytes.ToLower(domain)
-
-		return lower
+// parseIP parses text.  Addresses with zones are not supported by the index.
+func (b *Builder) parseIP(text []byte) (ip netip.Addr, ok bool) {
+	if b.ip.IsValid() && bytes.Equal(text, b.ipText) {
+		return b.ip, true
 	}
 
-	return domain
+	ip, err := netip.ParseAddr(string(text))
+	if err != nil || ip.Zone() != "" {
+		return netip.Addr{}, false
+	}
+
+	b.ip, b.ipText = ip, append(b.ipText[:0], text...)
+
+	return ip, true
 }
 
-// append writes one record and remembers where it starts.  A repeated plain
-// domain rule is ignored.  The first list id is the one already stored.
-func (b *Builder) append(name []byte, flags uint8, listID uint32, ips []netip.Addr) {
-	if flags&flagNetwork != 0 && b.dupNetwork(name, flags) {
-		return
-	}
-
-	rel := b.recs.Len()
-	if uint64(rel) > math.MaxUint32 {
-		return
-	}
-
-	if flags&flagNetwork != 0 && (len(b.slots) == 0 || (b.nets+1)*2 > len(b.slots)) {
-		b.rehash()
-	}
-
-	b.offs = append(b.offs, uint32(rel))
-	writeRecord(&b.recs, name, flags, listID, ips)
-	if flags&flagNetwork != 0 {
-		b.fillSlot(name, uint32(rel))
-		b.nets++
-	}
-}
-
-// dupNetwork reports whether this plain domain rule is already indexed.
-func (b *Builder) dupNetwork(name []byte, flags uint8) (dup bool) {
-	if len(b.slots) == 0 {
-		return false
-	}
-
-	h := hashName(name)
-	for n := 0; n <= int(b.mask); n++ {
-		slot := b.slots[(h+uint32(n))&b.mask]
-		if slot == 0 {
-			return false
-		}
-
-		gotFlags, _, got, _, ok := decodeRecord(b.recs.Bytes(), slot-1)
-		if ok &&
-			gotFlags&flagNetwork != 0 &&
-			(gotFlags&flagAllow) == (flags&flagAllow) &&
-			bytes.Equal(got, name) {
-			return true
+// addName collects one record.  Names of domain rules are lowercased; hosts
+// names are case-sensitive, as in urlfilter.
+func (b *Builder) addName(name []byte, c class, id uint64, ip netip.Addr) (err error) {
+	if len(b.raw)+rawNamePos+len(name) > runSize {
+		err = b.flush()
+		if err != nil {
+			return err
 		}
 	}
 
-	return false
-}
+	if b.raw == nil {
+		b.raw = make([]byte, 0, runSize)
+	}
 
-// fillSlot records the network rule written at off.  The slot table must
-// already be large enough.
-func (b *Builder) fillSlot(name []byte, off uint32) {
-	h := hashName(name)
-	for {
-		i := h & b.mask
-		if b.slots[i] == 0 {
-			b.slots[i] = off + 1
+	// #nosec G115 -- The offset is limited by runSize, and the length has been
+	// checked by the caller.
+	b.offs = append(b.offs, uint32(len(b.raw)))
+	rawClass := byte(c)
+	if ip.Is4() {
+		// Distinguish 1.2.3.4 from ::ffff:1.2.3.4.
+		rawClass |= rawIs4
+	}
 
-			return
+	b.raw = append(b.raw, byte(len(name)), rawClass)
+	b.raw = binary.LittleEndian.AppendUint64(b.raw, id)
+
+	var ip16 [16]byte
+	if ip.IsValid() {
+		ip16 = ip.As16()
+	}
+
+	b.raw = append(b.raw, ip16[:]...)
+	for i := len(name) - 1; i >= 0; i-- {
+		char := name[i]
+		if c != classHosts && char >= 'A' && char <= 'Z' {
+			char += 'a' - 'A'
 		}
 
-		h++
+		b.raw = append(b.raw, char)
 	}
+
+	return nil
 }
 
-// rehash grows the duplicate index and reinserts the network rules already
-// written.  Hosts rules are not indexed there.
-func (b *Builder) rehash() {
-	size := 1024
-	if len(b.slots) > 0 {
-		size = len(b.slots) * 2
-	}
+// rawKey returns the reversed name and the class of the raw record at off.
+func (b *Builder) rawKey(off uint32) (name []byte, c class) {
+	rec := b.raw[off:]
 
-	slots := make([]uint32, size)
-	mask := uint32(size - 1)
-	raw := b.recs.Bytes()
-	for _, off := range b.offs {
-		flags, _, name, _, ok := decodeRecord(raw, off)
-		if !ok || flags&flagNetwork == 0 {
-			continue
-		}
+	return rec[rawNamePos : rawNamePos+int(rec[0])], class(rec[rawClassPos] &^ rawIs4)
+}
 
-		h := hashName(name)
-		for {
-			i := h & mask
-			if slots[i] == 0 {
-				slots[i] = off + 1
-
-				break
-			}
-
-			h++
+// loadRaw fills r from the raw record at off.
+func (b *Builder) loadRaw(off uint32, r *record) {
+	rec := b.raw[off:]
+	name, c := b.rawKey(off)
+	r.n = copy(r.name[:], name)
+	r.class = c
+	r.id = binary.LittleEndian.Uint64(rec[rawIDPos:])
+	r.ip = netip.Addr{}
+	if c == classHosts {
+		r.ip = netip.AddrFrom16([16]byte(rec[rawIPPos:rawNamePos]))
+		if rec[rawClassPos]&rawIs4 != 0 {
+			r.ip = r.ip.Unmap()
 		}
 	}
-
-	b.slots = slots
-	b.mask = mask
 }
 
-// hashName is FNV-1a for the duplicate index.
-func hashName(name []byte) (h uint32) {
-	h = 2166136261
-	for _, c := range name {
-		h ^= uint32(c)
-		h *= 16777619
-	}
-
-	return h
-}
-
-// Build compiles the collected rules.  Duplicate names are merged: stacked
-// blocklists repeat the same domains, and keeping each copy is what made the
-// process run out of memory.  It returns a nil index when no simple rules were
-// collected.
-func (b *Builder) Build() (idx *Index, err error) {
+// flush sorts the collected rules and writes them out as a run.
+func (b *Builder) flush() (err error) {
 	if len(b.offs) == 0 {
-		return nil, nil
-	}
-
-	packed, blockOffs, count := b.compact()
-	if count == 0 {
-		return nil, nil
-	}
-
-	size64 := uint64(headerSize) + uint64(len(blockOffs))*4 + uint64(len(packed))
-	if size64 > math.MaxUint32 || size64 > uint64(math.MaxInt) {
-		return nil, fmt.Errorf("simple-rule index is too large: %d bytes", size64)
-	}
-
-	// Drop the unsorted copy and the duplicate hash before the mapping is
-	// allocated, so those copies are not live together with the final table.
-	b.recs = bytes.Buffer{}
-	b.offs = nil
-	b.slots = nil
-
-	data, heap, err := allocIndex(int(size64))
-	if err != nil {
-		return nil, fmt.Errorf("allocating simple-rule index: %w", err)
-	}
-
-	idx = &Index{
-		data:  data,
-		count: uint32(count),
-		heap:  heap,
-	}
-
-	binary.LittleEndian.PutUint32(data[0:], indexMagic)
-	binary.LittleEndian.PutUint32(data[4:], indexVersion)
-	binary.LittleEndian.PutUint32(data[8:], uint32(count))
-	binary.LittleEndian.PutUint32(data[12:], blockSize)
-
-	recStart := headerSize + len(blockOffs)*4
-	for i, off := range blockOffs {
-		binary.LittleEndian.PutUint32(data[headerSize+i*4:], uint32(recStart)+off)
-	}
-
-	copy(data[recStart:], packed)
-
-	return idx, nil
-}
-
-// compact sorts rules by reversed name and writes them front-coded.  A block
-// leader stores the whole reversed name.  Each following record stores only
-// the reversed bytes that differ from the previous name, not from the leader.
-// Block offsets are relative to the packed bytes.
-func (b *Builder) compact() (packed []byte, blockOffs []uint32, count int) {
-	raw := b.recs.Bytes()
-	sort.Slice(b.offs, func(i, j int) bool {
-		left, _ := nameAt(raw, b.offs[i])
-		right, _ := nameAt(raw, b.offs[j])
-		if cmp := compareReversed(left, right); cmp != 0 {
-			return cmp < 0
-		}
-
-		return b.offs[i] < b.offs[j]
-	})
-
-	var out bytes.Buffer
-	var prev []byte
-	for i := 0; i < len(b.offs); {
-		name, ok := nameAt(raw, b.offs[i])
-		if !ok {
-			i++
-
-			continue
-		}
-
-		j := i + 1
-		for j < len(b.offs) {
-			next, okNext := nameAt(raw, b.offs[j])
-			if !okNext || !bytes.Equal(name, next) {
-				break
-			}
-
-			j++
-		}
-
-		items := groupItems(raw, b.offs[i:j])
-		for _, it := range items {
-			if count%blockSize == 0 {
-				blockOffs = append(blockOffs, uint32(out.Len()))
-			}
-
-			writePacked(&out, prev, it, count%blockSize == 0)
-			prev = append(prev[:0], it.name...)
-			count++
-		}
-
-		i = j
-	}
-
-	return out.Bytes(), blockOffs, count
-}
-
-// item is one merged rule before front-coding.
-type item struct {
-	name  []byte
-	ips   []netip.Addr
-	id    uint32
-	flags uint8
-}
-
-// groupItems merges one domain's raw records.  Network rules keep the earliest
-// list id.  Hosts rules keep every distinct address in load order.
-func groupItems(raw []byte, group []uint32) (items []item) {
-	var (
-		allowID   uint32
-		blockID   uint32
-		haveAllow bool
-		haveBlock bool
-		hostID    uint32
-		haveHost  bool
-		hostIPs   []netip.Addr
-		name      []byte
-	)
-
-	for _, off := range group {
-		flags, id, gotName, ips, ok := decodeRecord(raw, off)
-		if !ok {
-			continue
-		}
-
-		name = gotName
-		if flags&flagNetwork != 0 {
-			if flags&flagAllow != 0 {
-				if !haveAllow {
-					allowID = id
-					haveAllow = true
-				}
-			} else if !haveBlock {
-				blockID = id
-				haveBlock = true
-			}
-
-			continue
-		}
-
-		if !haveHost {
-			hostID = id
-			haveHost = true
-		}
-
-		for _, ip := range ips {
-			if !containsAddr(hostIPs, ip) {
-				hostIPs = append(hostIPs, ip)
-			}
-		}
-	}
-
-	if len(name) == 0 {
 		return nil
 	}
 
-	if haveAllow {
-		items = append(items, item{name: name, id: allowID, flags: flagAllow | flagNetwork})
+	slices.SortFunc(b.offs, func(x, y uint32) (res int) {
+		xName, xClass := b.rawKey(x)
+		yName, yClass := b.rawKey(y)
+
+		// Compare offsets last to keep the load order.
+		return cmp.Or(bytes.Compare(xName, yName), cmp.Compare(xClass, yClass), cmp.Compare(x, y))
+	})
+
+	if b.spool == nil {
+		b.spool = newSpool(b.dir)
 	}
 
-	if haveBlock {
-		items = append(items, item{name: name, id: blockID, flags: flagNetwork})
-	}
-
-	if haveHost {
-		// The packed address count is one byte.  More than 255 addresses are
-		// split across records so the count cannot wrap and shift the next rule.
-		for len(hostIPs) > 0 {
-			n := len(hostIPs)
-			if n > 255 {
-				n = 255
-			}
-
-			chunk := hostIPs[:n]
-			hostIPs = hostIPs[n:]
-			items = append(items, item{name: name, ips: chunk, id: hostID})
-		}
-	}
-
-	return items
-}
-
-// compareReversed orders names by their reversed bytes, so shared suffixes
-// sort together.
-func compareReversed(a, b []byte) (cmp int) {
-	ia := len(a) - 1
-	ib := len(b) - 1
-	for ia >= 0 && ib >= 0 {
-		if a[ia] != b[ib] {
-			if a[ia] < b[ib] {
-				return -1
-			}
-
-			return 1
+	w := bufio.NewWriterSize(b.spool, ioBufSize)
+	var prev *record
+	cur, spare := &record{}, &record{}
+	var buf []byte
+	for _, off := range b.offs {
+		b.loadRaw(off, cur)
+		if prev != nil && isRepeated(prev, cur) {
+			continue
 		}
 
-		ia--
-		ib--
-	}
-
-	switch {
-	case ia < 0 && ib >= 0:
-		return -1
-	case ib < 0 && ia >= 0:
-		return 1
-	default:
-		return 0
-	}
-}
-
-// writePacked appends one front-coded record.  leader stores the whole
-// reversed name.  Other records store only the reversed bytes that differ
-// from the previous name.
-func writePacked(buf *bytes.Buffer, prev []byte, it item, leader bool) {
-	shared := 0
-	if !leader {
-		shared = sharedSuffix(prev, it.name)
-	}
-
-	var sufLen int
-	if leader {
-		buf.WriteByte(prefixFull)
-		sufLen = len(it.name)
-	} else {
-		buf.WriteByte(byte(shared))
-		sufLen = len(it.name) - shared
-	}
-
-	buf.WriteByte(byte(sufLen))
-	buf.WriteByte(it.flags)
-
-	var idb [2]byte
-	binary.LittleEndian.PutUint16(idb[:], uint16(it.id))
-	buf.Write(idb[:])
-	buf.WriteByte(byte(len(it.ips)))
-
-	if leader {
-		writeReversed(buf, it.name)
-	} else {
-		writeReversed(buf, it.name[:len(it.name)-shared])
-	}
-
-	for _, ip := range it.ips {
-		if ip.Is4() {
-			buf.WriteByte(4)
-			addr := ip.As4()
-			buf.Write(addr[:])
-		} else {
-			buf.WriteByte(16)
-			addr := ip.As16()
-			buf.Write(addr[:])
-		}
-	}
-}
-
-// sharedSuffix returns how many trailing bytes a and b share.
-func sharedSuffix(a, b []byte) (n int) {
-	for n < len(a) && n < len(b) && a[len(a)-1-n] == b[len(b)-1-n] {
-		n++
-	}
-
-	return n
-}
-
-// writeReversed writes name last byte first.
-func writeReversed(buf *bytes.Buffer, name []byte) {
-	for i := len(name) - 1; i >= 0; i-- {
-		buf.WriteByte(name[i])
-	}
-}
-
-// writeRecord appends one raw record to buf.
-func writeRecord(buf *bytes.Buffer, name []byte, flags uint8, listID uint32, ips []netip.Addr) {
-	buf.WriteByte(byte(len(name)))
-	buf.WriteByte(flags)
-
-	var idb [4]byte
-	binary.LittleEndian.PutUint32(idb[:], listID)
-	buf.Write(idb[:])
-	buf.WriteByte(byte(len(ips)))
-	buf.Write(name)
-
-	for _, ip := range ips {
-		if ip.Is4() {
-			buf.WriteByte(4)
-			addr := ip.As4()
-			buf.Write(addr[:])
-		} else {
-			buf.WriteByte(16)
-			addr := ip.As16()
-			buf.Write(addr[:])
-		}
-	}
-}
-
-// decodeRecord reads one record from data at off.
-func decodeRecord(
-	data []byte,
-	off uint32,
-) (flags uint8, id uint32, name []byte, ips []netip.Addr, ok bool) {
-	if int(off)+recFixed > len(data) {
-		return 0, 0, nil, nil, false
-	}
-
-	nameLen := int(data[off])
-	flags = data[off+1]
-	id = binary.LittleEndian.Uint32(data[off+2 : off+6])
-	nIP := int(data[off+6])
-	nameStart := int(off) + recFixed
-	nameEnd := nameStart + nameLen
-	if nameEnd > len(data) {
-		return 0, 0, nil, nil, false
-	}
-
-	name = data[nameStart:nameEnd]
-	pos := nameEnd
-	ips = make([]netip.Addr, 0, nIP)
-	for range nIP {
-		if pos >= len(data) {
-			return 0, 0, nil, nil, false
+		buf = appendRecord(buf[:0], prev, cur)
+		_, err = w.Write(buf)
+		if err != nil {
+			return fmt.Errorf("writing run: %w", err)
 		}
 
-		n := int(data[pos])
-		pos++
-		if (n != 4 && n != 16) || pos+n > len(data) {
-			return 0, 0, nil, nil, false
-		}
-
-		if n == 4 {
-			ips = append(ips, netip.AddrFrom4([4]byte(data[pos:pos+4])))
-		} else {
-			ips = append(ips, netip.AddrFrom16([16]byte(data[pos:pos+16])))
-		}
-
-		pos += n
+		prev, cur, spare = cur, spare, cur
 	}
 
-	return flags, id, name, ips, true
-}
-
-// nameAt returns the name stored at off.
-func nameAt(data []byte, off uint32) (name []byte, ok bool) {
-	_, _, name, _, ok = decodeRecord(data, off)
-
-	return name, ok
-}
-
-// containsAddr reports whether ips already contains ip.
-func containsAddr(ips []netip.Addr, ip netip.Addr) (ok bool) {
-	for _, have := range ips {
-		if have == ip {
-			return true
-		}
+	err = w.Flush()
+	if err != nil {
+		return fmt.Errorf("writing run: %w", err)
 	}
 
-	return false
+	b.noteFileErr(b.spool)
+	b.runEnds = append(b.runEnds, b.spool.size)
+	b.raw, b.offs = b.raw[:0], b.offs[:0]
+
+	return nil
 }
 
-// allocIndex returns size bytes of index storage.  A failed mapping falls back
-// to one heap slice.  That slice has no interior pointers, so the garbage
-// collector does not scan the rules.
-func allocIndex(size int) (data []byte, heap bool, err error) {
-	data, err = mmapAlloc(size)
+// isRepeated reports whether cur adds nothing to prev, which precedes it.  The
+// list ID is not compared, because the first list that has a rule wins.
+func isRepeated(prev, cur *record) (ok bool) {
+	return prev.class == cur.class &&
+		prev.ip == cur.ip &&
+		bytes.Equal(prev.reversed(), cur.reversed())
+}
+
+// Build compiles the collected rules.  Rules present in several lists are
+// stored once.  It returns a nil index when there are no simple rules.  b must
+// not be used after that, except for closing it.
+func (b *Builder) Build() (idx *Index, err error) {
+	err = b.flush()
+	if err != nil {
+		return nil, err
+	}
+
+	// Release the collecting buffer before merging.
+	b.raw, b.offs = nil, nil
+	if len(b.runEnds) == 0 {
+		return nil, nil
+	}
+
+	out := newSpool(b.dir)
+	w := &indexWriter{w: bufio.NewWriterSize(out, ioBufSize)}
+	err = b.merge(w)
 	if err == nil {
-		return data, false, nil
+		err = w.finish()
 	}
 
-	return make([]byte, size), true, nil
+	if err != nil {
+		out.Close()
+
+		return nil, fmt.Errorf("writing index: %w", err)
+	}
+
+	m, err := out.freeze()
+	b.noteFileErr(out)
+	if err != nil {
+		return nil, fmt.Errorf("mapping index: %w", err)
+	}
+
+	return &Index{
+		mapping:  m,
+		tablePos: int(w.pos),
+		blocks:   len(w.blocks),
+		count:    w.count,
+	}, nil
+}
+
+// merge writes the records of all runs to w in order.
+func (b *Builder) merge(w *indexWriter) (err error) {
+	h := make(runHeap, 0, len(b.runEnds))
+	start := int64(0)
+	for i, end := range b.runEnds {
+		r := &runReader{
+			r:     bufio.NewReaderSize(io.NewSectionReader(b.spool, start, end-start), ioBufSize),
+			order: i,
+		}
+		start = end
+
+		var ok bool
+		ok, err = r.next()
+		if err != nil {
+			return err
+		} else if ok {
+			h = append(h, r)
+		}
+	}
+
+	heap.Init(&h)
+	for len(h) > 0 {
+		r := h[0]
+		err = w.add(&r.rec)
+		if err != nil {
+			return err
+		}
+
+		var ok bool
+		ok, err = r.next()
+		if err != nil {
+			return err
+		} else if ok {
+			heap.Fix(&h, 0)
+		} else {
+			heap.Pop(&h)
+		}
+	}
+
+	return nil
+}
+
+// runReader reads a sorted run.
+type runReader struct {
+	r *bufio.Reader
+
+	// order is the index of the run.  Rules of earlier runs come first.
+	order int
+
+	rec record
+}
+
+// next reads the next record into r.rec.  ok is false at the end of the run.
+func (r *runReader) next() (ok bool, err error) {
+	data, err := r.r.Peek(maxRecordLen)
+	if err != nil && err != io.EOF {
+		return false, fmt.Errorf("reading run: %w", err)
+	} else if len(data) == 0 {
+		return false, nil
+	}
+
+	n := r.rec.decode(data)
+	if n == 0 {
+		return false, errors.Error("reading run: bad record")
+	}
+
+	_, err = r.r.Discard(n)
+
+	return err == nil, err
+}
+
+// runHeap is a heap of runs ordered by their current records.
+type runHeap []*runReader
+
+// type check
+var _ heap.Interface = (*runHeap)(nil)
+
+// Len implements the [heap.Interface] interface for runHeap.
+func (h runHeap) Len() (n int) { return len(h) }
+
+// Swap implements the [heap.Interface] interface for runHeap.
+func (h runHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+// Less implements the [heap.Interface] interface for runHeap.
+func (h runHeap) Less(i, j int) (ok bool) {
+	x, y := h[i], h[j]
+
+	return cmp.Or(
+		bytes.Compare(x.rec.reversed(), y.rec.reversed()),
+		cmp.Compare(x.rec.class, y.rec.class),
+		cmp.Compare(x.order, y.order),
+	) < 0
+}
+
+// Push implements the [heap.Interface] interface for *runHeap.
+func (h *runHeap) Push(x any) { *h = append(*h, x.(*runReader)) }
+
+// Pop implements the [heap.Interface] interface for *runHeap.
+func (h *runHeap) Pop() (x any) {
+	last := len(*h) - 1
+	x = (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+
+	return x
+}
+
+// maxSeenIPs is the size after which the set of addresses is reallocated
+// instead of being cleared, since clearing takes time proportional to capacity.
+const maxSeenIPs = 64
+
+// indexWriter writes sorted records in the index format, which is the blocks
+// followed by the table of their offsets.
+type indexWriter struct {
+	w *bufio.Writer
+
+	// seenIPs are the addresses of the current hosts name.
+	seenIPs map[netip.Addr]struct{}
+
+	blocks []uint32
+	buf    []byte
+	pos    uint64
+	count  int
+	prev   record
+}
+
+// add writes r unless it repeats an earlier record.
+func (w *indexWriter) add(r *record) (err error) {
+	if w.isKnown(r) {
+		return nil
+	}
+
+	prev := &w.prev
+	if w.count%blockSize == 0 {
+		if w.pos > math.MaxUint32 {
+			return errors.Error("too many rules")
+		}
+
+		w.blocks = append(w.blocks, uint32(w.pos))
+		prev = nil
+	}
+
+	w.buf = appendRecord(w.buf[:0], prev, r)
+	_, err = w.w.Write(w.buf)
+	if err != nil {
+		return err
+	}
+
+	w.pos += uint64(len(w.buf))
+	w.count++
+	w.prev = *r
+
+	return nil
+}
+
+// isKnown reports whether the rule in r has already been written.
+func (w *indexWriter) isKnown(r *record) (ok bool) {
+	sameRule := w.count > 0 &&
+		w.prev.class == r.class &&
+		bytes.Equal(w.prev.reversed(), r.reversed())
+	if r.class != classHosts {
+		return sameRule
+	}
+
+	if !sameRule {
+		if len(w.seenIPs) > maxSeenIPs || w.seenIPs == nil {
+			w.seenIPs = map[netip.Addr]struct{}{}
+		} else {
+			clear(w.seenIPs)
+		}
+	}
+
+	_, ok = w.seenIPs[r.ip]
+	w.seenIPs[r.ip] = struct{}{}
+
+	return ok
+}
+
+// finish writes the block table.
+func (w *indexWriter) finish() (err error) {
+	if w.pos+uint64(len(w.blocks))*blockOffLen > math.MaxInt {
+		return errors.Error("too many rules")
+	}
+
+	for _, off := range w.blocks {
+		w.buf = binary.LittleEndian.AppendUint32(w.buf[:0], off)
+		_, err = w.w.Write(w.buf)
+		if err != nil {
+			return err
+		}
+	}
+
+	return w.w.Flush()
 }

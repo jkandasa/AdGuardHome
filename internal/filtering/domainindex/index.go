@@ -6,23 +6,29 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net/netip"
+	"sort"
 	"strings"
 
 	"github.com/AdguardTeam/urlfilter/rules"
 )
 
+// blockOffLen is the length of an item of the block table.
+const blockOffLen = 4
+
 // Index is a read-only domain index.  A nil *Index contains no rules and is
-// safe to query.  Close releases the underlying mapping.
+// safe to query.  Close releases the underlying memory.
 type Index struct {
-	// data is the whole index.  It is either an anonymous mapping or, if that
-	// was not available, a single heap slice with no interior pointers.
-	data []byte
+	// mapping contains the blocks and the block table.  It is nil after Close.
+	mapping *mapping
 
-	// count is the number of stored rules after duplicate names are merged.
-	count uint32
+	// tablePos is the position of the block table.
+	tablePos int
 
-	// heap is true when data is a Go slice rather than a mapping.
-	heap bool
+	// blocks is the number of blocks.
+	blocks int
+
+	// count is the number of stored rules after duplicates are removed.
+	count int
 }
 
 // Rule is one simple "||domain^" or "@@||domain^" rule.
@@ -52,24 +58,36 @@ func (idx *Index) Len() (n int) {
 		return 0
 	}
 
-	return int(idx.count)
+	return idx.count
+}
+
+// Size returns the size of the index in bytes.
+func (idx *Index) Size() (n int) {
+	if idx == nil || idx.mapping == nil {
+		return 0
+	}
+
+	return len(idx.mapping.data)
+}
+
+// IsFileBacked reports whether the index is a mapped file, in which case the OS
+// can reclaim its memory when needed.
+func (idx *Index) IsFileBacked() (ok bool) {
+	return idx != nil && idx.mapping != nil && idx.mapping.kind == mappingFile
 }
 
 // Close releases the index memory.  It is safe to call on a nil index and more
 // than once.
 func (idx *Index) Close() (err error) {
-	if idx == nil || len(idx.data) == 0 {
+	if idx == nil || idx.mapping == nil {
 		return nil
 	}
 
-	data := idx.data
-	idx.data = nil
+	m := idx.mapping
+	idx.mapping = nil
 	idx.count = 0
-	if idx.heap {
-		return nil
-	}
 
-	return mmapFree(data)
+	return m.Close()
 }
 
 // MatchDomain returns the most specific simple domain rule of the requested
@@ -92,8 +110,11 @@ func (idx *Index) MatchDomain(host string, allow bool) (rule Rule, ok bool) {
 	}
 
 	for name := stem; name != ""; {
-		if rule, hit := idx.networkRule(name, allow); hit {
-			return rule, true
+		// A subdomain prefix must have something before its dot.
+		if len(stem)-len(name) != 1 {
+			if rule, hit := idx.networkRule(name, allow); hit {
+				return rule, true
+			}
 		}
 
 		dot := strings.IndexByte(name, '.')
@@ -109,34 +130,25 @@ func (idx *Index) MatchDomain(host string, allow bool) (rule Rule, ok bool) {
 
 // networkRule returns the "||domain^" or "@@||domain^" rule stored for name.
 func (idx *Index) networkRule(name string, allow bool) (rule Rule, ok bool) {
-	var (
-		found bool
-		id    uint32
-	)
+	want, prefix := classBlock, "||"
+	if allow {
+		want, prefix = classAllow, "@@||"
+	}
 
-	idx.visit(name, func(flags uint8, list uint32, _ []netip.Addr) bool {
-		if flags&flagNetwork == 0 || (flags&flagAllow != 0) != allow {
-			return true
+	idx.visit(name, func(r *record) (cont bool) {
+		if r.class == want {
+			ok = true
+			rule = Rule{
+				Text:   prefix + name + "^",
+				ListID: rules.ListID(r.id),
+			}
 		}
 
-		found = true
-		id = list
-
-		return false
+		// Records are sorted by class.
+		return r.class < want
 	})
-	if !found {
-		return Rule{}, false
-	}
 
-	text := "||" + name + "^"
-	if allow {
-		text = "@@||" + name + "^"
-	}
-
-	return Rule{
-		Text:   text,
-		ListID: rules.ListID(id),
-	}, true
+	return rule, ok
 }
 
 // domainStem returns the leading slice of host that can participate in a
@@ -191,16 +203,12 @@ func (idx *Index) MatchHosts(host string) (hosts []Host) {
 		return nil
 	}
 
-	idx.visit(host, func(flags uint8, id uint32, ips []netip.Addr) bool {
-		if flags&flagNetwork != 0 {
-			return true
-		}
-
-		for _, ip := range ips {
+	idx.visit(host, func(r *record) (cont bool) {
+		if r.class == classHosts {
 			hosts = append(hosts, Host{
-				Text:   ip.String() + " " + host,
-				IP:     ip,
-				ListID: rules.ListID(id),
+				Text:   r.ip.String() + " " + host,
+				IP:     r.ip,
+				ListID: rules.ListID(r.id),
 			})
 		}
 
@@ -210,173 +218,55 @@ func (idx *Index) MatchHosts(host string) (hosts []Host) {
 	return hosts
 }
 
-// visit calls fn for every record whose domain is name.  fn returning false
-// stops the walk.  Names are stored reversed.  Lookup binary-searches block
-// leaders, steps back one block, and scans that block and the next, stopping
-// once a reconstructed name sorts after the key.  Non-leaders store the
-// reversed bytes that differ from the previous name.
-func (idx *Index) visit(name string, fn func(flags uint8, id uint32, ips []netip.Addr) bool) {
-	if idx == nil || idx.count == 0 || len(name) == 0 || len(name) > maxNameLen {
+// visit calls fn for every record with the given name until it returns false.
+// The record is only valid during the call.
+func (idx *Index) visit(name string, fn func(r *record) (cont bool)) {
+	if len(name) > maxNameLen {
 		return
 	}
 
-	var key [maxNameLen]byte
-	for i := 0; i < len(name); i++ {
+	var keyBuf [maxNameLen]byte
+	key := keyBuf[:len(name)]
+	for i := range len(name) {
 		key[len(name)-1-i] = name[i]
 	}
 
-	block := idx.findBlock(key[:len(name)])
-	idx.scanBlocks(block, key[:len(name)], fn)
-}
+	// Records with the same name may start in the block before the first one
+	// that has a leader not less than key, and may take any number of blocks.
+	block := sort.Search(idx.blocks, func(i int) (ok bool) {
+		return bytes.Compare(idx.leader(i), key) >= 0
+	})
+	block = max(block-1, 0)
 
-// nBlocks returns the number of front-coded blocks.
-func (idx *Index) nBlocks() (n int) {
-	n = (int(idx.count) + blockSize - 1) / blockSize
-	if n < 1 {
-		return 0
-	}
-
-	return n
-}
-
-// blockPos returns the absolute offset of block b's first record.
-func (idx *Index) blockPos(b int) (pos int) {
-	off := headerSize + b*4
-
-	return int(binary.LittleEndian.Uint32(idx.data[off : off+4]))
-}
-
-// findBlock returns the first block that can contain key.  key is the reversed
-// domain.
-func (idx *Index) findBlock(key []byte) (block int) {
-	nBlocks := idx.nBlocks()
-	lo, hi := 0, nBlocks
-	for lo < hi {
-		mid := (lo + hi) / 2
-		rev, ok := idx.leader(mid)
-		if !ok || bytes.Compare(rev, key) < 0 {
-			lo = mid + 1
-
-			continue
-		}
-
-		hi = mid
-	}
-
-	if lo > 0 {
-		lo--
-	}
-
-	return lo
-}
-
-// leader returns the reversed name of a block leader.
-func (idx *Index) leader(block int) (rev []byte, ok bool) {
-	pos := idx.blockPos(block)
-	if pos < 0 || pos+packedFixed > len(idx.data) || idx.data[pos] != prefixFull {
-		return nil, false
-	}
-
-	sufLen := int(idx.data[pos+1])
-	start := pos + packedFixed
-	if start+sufLen > len(idx.data) {
-		return nil, false
-	}
-
-	return idx.data[start : start+sufLen], true
-}
-
-// scanBlocks walks block and the following block until names pass key.
-func (idx *Index) scanBlocks(
-	block int,
-	key []byte,
-	fn func(flags uint8, id uint32, ips []netip.Addr) bool,
-) {
-	nBlocks := idx.nBlocks()
-	var rev [maxNameLen]byte
-	revLen := 0
-	pos := idx.blockPos(block)
-	endBlock := block + 2
-	if endBlock > nBlocks {
-		endBlock = nBlocks
-	}
-
-	end := len(idx.data)
-	if endBlock < nBlocks {
-		end = idx.blockPos(endBlock)
-	}
-
-	for pos+packedFixed <= end && pos+packedFixed <= len(idx.data) {
-		prefix := idx.data[pos]
-		sufLen := int(idx.data[pos+1])
-		flags := idx.data[pos+2]
-		id := uint32(binary.LittleEndian.Uint16(idx.data[pos+3 : pos+5]))
-		nIP := int(idx.data[pos+5])
-		sufStart := pos + packedFixed
-		sufEnd := sufStart + sufLen
-		if sufEnd > len(idx.data) {
+	data := idx.mapping.data[:idx.tablePos]
+	r := record{}
+	for pos := idx.blockPos(block); pos < len(data); {
+		n := r.decode(data[pos:])
+		if n == 0 {
 			return
 		}
 
-		suf := idx.data[sufStart:sufEnd]
-		if prefix == prefixFull {
-			if sufLen > len(rev) {
-				return
-			}
-
-			copy(rev[:sufLen], suf)
-			revLen = sufLen
-		} else {
-			n := int(prefix) + sufLen
-			if int(prefix) > revLen || n > len(rev) {
-				return
-			}
-
-			copy(rev[prefix:n], suf)
-			revLen = n
-		}
-
-		ipPos := sufEnd
-		var stack [8]netip.Addr
-		ips := stack[:0]
-		if nIP > len(stack) {
-			ips = make([]netip.Addr, 0, nIP)
-		}
-
-		for range nIP {
-			if ipPos >= len(idx.data) {
-				return
-			}
-
-			n := int(idx.data[ipPos])
-			ipPos++
-			if (n != 4 && n != 16) || ipPos+n > len(idx.data) {
-				return
-			}
-
-			if n == 4 {
-				ips = append(ips, netip.AddrFrom4([4]byte(idx.data[ipPos:ipPos+4])))
-			} else {
-				ips = append(ips, netip.AddrFrom16([16]byte(idx.data[ipPos:ipPos+16])))
-			}
-
-			ipPos += n
-		}
-
-		cmp := bytes.Compare(rev[:revLen], key)
-		if cmp > 0 {
-			return
-		}
-
-		if cmp == 0 && !fn(flags, id, ips) {
-			return
-		}
-
-		pos = ipPos
-		if pos >= end {
+		pos += n
+		c := bytes.Compare(r.reversed(), key)
+		if c > 0 || (c == 0 && !fn(&r)) {
 			return
 		}
 	}
+}
+
+// blockPos returns the position of a block.
+func (idx *Index) blockPos(block int) (pos int) {
+	return int(binary.LittleEndian.Uint32(idx.mapping.data[idx.tablePos+block*blockOffLen:]))
+}
+
+// leader returns the reversed name of the first record of a block.  That record
+// always has a list ID and a complete name.
+func (idx *Index) leader(block int) (name []byte) {
+	data := idx.mapping.data[idx.blockPos(block):idx.tablePos]
+	_, idLen := binary.Uvarint(data[recordFixedLen:])
+	start := recordFixedLen + idLen
+
+	return data[start : start+int(data[2])]
 }
 
 // asciiLower returns host in ASCII lowercase.  It allocates only when host
