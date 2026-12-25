@@ -16,7 +16,7 @@ permissions:
 
 # Make sure that the newest commit is the one that keeps the tag.
 concurrency:
-  group: publish-image
+  group: publish-image-${{ github.ref }}
   cancel-in-progress: true
 
 env:
